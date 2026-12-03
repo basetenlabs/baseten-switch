@@ -29,6 +29,8 @@ import (
 func TestMain(m *testing.M) {
 	restoreSavedKeyStore := auth.UseFileSavedAPIKeyStoreForTesting()
 	useMemoryRouterApprovals()
+	// Tests use a standalone CLI launch by default.
+	isServiceProcess = func() bool { return false }
 	dir, err := os.MkdirTemp("", "baseten-launchagents")
 	if err != nil {
 		panic(err)
