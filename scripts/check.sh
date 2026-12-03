@@ -196,8 +196,8 @@ fi
 # --------------------------------------------- smoke: scratch gateway
 # Boots a throwaway gateway on scratch ports with a config that has an
 # unresolved ${VAR} and a baseten-routed client with no credential, then
-# asserts healthz plus both preflight warnings. Isolated via env: its own
-# config, pidfile, telemetry, admin addr, and a nonexistent OAuth profile.
+# asserts healthz plus both preflight warnings. A temporary home isolates the
+# router's saved settings and credentials.
 step "smoke: scratch gateway boot + preflight"
 cat > "$TMPDIR_CHECK/gateway.yaml" <<EOF
 global:
@@ -213,12 +213,10 @@ clients:
       default_model: zai-org/GLM-5.2
       fallback_route: openai
 EOF
-env BASETEN_SWITCH_CONFIG_PATH="$TMPDIR_CHECK/gateway.yaml" \
-    BASETEN_SWITCH_ENV_FILE="$TMPDIR_CHECK/nonexistent.env" \
+env -i HOME="$TMPDIR_CHECK" PATH="$PATH" \
+    BASETEN_SWITCH_CONFIG_PATH="$TMPDIR_CHECK/gateway.yaml" \
     BASETEN_SWITCH_ADMIN_ADDR="127.0.0.1:$ADMIN_PORT" \
     BASETEN_SWITCH_GATEWAY_PIDFILE="$TMPDIR_CHECK/gw.pid" \
-    BASETEN_API_KEY= \
-    BASETEN_SWITCH_OAUTH_PROFILE=baseten-switch-check-nonexistent \
     ./bin/baseten-switch gateway start --foreground --port "$ADMIN_PORT" \
     > "$TMPDIR_CHECK/gateway.log" 2>&1 &
 GW_PID=$!
@@ -246,7 +244,8 @@ echo "ok (healthz + placeholder warning + credential banner)"
 # is sent through it. BASETEN_SWITCH_DOOR_PIDFILE is scratched so the real
 # ~/.config/baseten-switch/door.pid is never touched.
 step "smoke: scratch door boot + doorz"
-env BASETEN_SWITCH_DOOR_PIDFILE="$TMPDIR_CHECK/door.pid" \
+env -i HOME="$TMPDIR_CHECK" PATH="$PATH" \
+    BASETEN_SWITCH_DOOR_PIDFILE="$TMPDIR_CHECK/door.pid" \
     ./bin/baseten-switch door --port "$DOOR_PORT=anthropic:127.0.0.1:$DEAD_ROUTER_PORT" --probe-interval 1s \
     > "$TMPDIR_CHECK/door.log" 2>&1 &
 DOOR_PID=$!
@@ -304,18 +303,16 @@ updown() {
     # BASETEN_SWITCH_MENUBAR=off: likewise, the gate must never quit or relaunch
     # the user's real menubar app (the up/down menubar step is covered
     # by unit tests over the runCmd seam).
-    env BASETEN_SWITCH_LAUNCHD=off \
+    env -i HOME="$TMPDIR_CHECK" PATH="$PATH" \
+        BASETEN_SWITCH_LAUNCHD=off \
         BASETEN_SWITCH_MENUBAR=off \
         BASETEN_SWITCH_CONFIG_PATH="$UP_DIR/gateway.yaml" \
-        BASETEN_SWITCH_ENV_FILE="$UP_DIR/nonexistent.env" \
         BASETEN_SWITCH_ADMIN_ADDR="127.0.0.1:$UPDOWN_ADMIN_PORT" \
         BASETEN_SWITCH_GATEWAY_PIDFILE="$UP_DIR/gw.pid" \
         BASETEN_SWITCH_DOOR_PIDFILE="$UP_DIR/door.pid" \
         BASETEN_SWITCH_GATEWAY_LOG="$UP_DIR/router.log" \
         BASETEN_SWITCH_DOOR_LOG="$UP_DIR/door.log" \
         BASETEN_SWITCH_TELEMETRY_DIR="$UP_DIR/telemetry" \
-        BASETEN_SWITCH_OAUTH_PROFILE=baseten-switch-check-nonexistent \
-        BASETEN_API_KEY= \
         ./bin/baseten-switch "$@"
 }
 
