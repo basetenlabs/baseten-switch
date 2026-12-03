@@ -277,7 +277,7 @@ first upstream attempt and never inspect or retry error bodies.
 | Key | Type | Description |
 |---|---|---|
 | `header` | enum: `Authorization`,`x-api-key` | Which request header the harness sends its credential in. Claude Code sends `Authorization: Bearer …`; raw SDK clients may use `x-api-key`. |
-| `value` | string (secret ref) | `${VAR}` style env reference (resolved from `~/.config/baseten-switch/env` then process env). Compared against incoming header value; mismatch returns 401. |
+| `value` | string (secret ref) | `${VAR}` reference used to report the harness credential’s configuration status. The process environment takes precedence over `~/.config/baseten-switch/env`. |
 
 ## `door`
 
@@ -292,7 +292,7 @@ unchanged ports keep serving, removed ports shut down, new ports bind.
 | `probe_interval` | duration | `3s` | Health-probe cadence against the router while tripped. |
 | `ports[]` | list[object] | `[]` | Harness-facing ports. |
 | `ports[].bind_addr` | string | (required) | `host:port` the door listens on (what harness env points at). |
-| `ports[].router_addr` | string | (required) | The router listener behind this port; must match one or more clients' `bind_addr`. Fallback hosts are derived per path from those clients' shapes. |
+| `ports[].router_addr` | string | (required) | The local router listener behind this port; must match one or more clients' `bind_addr`. Switch connects to a wildcard listener through loopback. Fallback hosts are derived per path from those clients' shapes. |
 
 ## `${VAR}` substitution
 
@@ -301,9 +301,24 @@ substituted at gateway startup from:
 1. process environment (set when the gateway was started)
 2. `~/.config/baseten-switch/env` (mode 0600, KEY=VALUE lines)
 
-Resolved values are never written back to disk. The Tauri UI never
-displays resolved secrets; it shows the `${VAR_NAME}` placeholder
-verbatim and lets the user edit only the variable name.
+The config and secrets HTTP resources support GET. Config reads preserve variable
+references and hide literal credentials. Use the local CLI or edit the settings
+file to change configuration. Manage a saved Baseten key with `baseten-switch auth api-key`.
+
+### Custom provider and account URLs
+
+Set a custom provider URL in the gateway’s launch environment. For a macOS
+service, run `BASETEN_BASE_URL=https://models.example.com baseten-switch up --install`
+with your chosen URL. Switch records the choice for that configuration in your
+login Keychain and reuses it on subsequent starts and installs. When upgrading
+a service with existing custom settings, supply the intended values once from
+your terminal with `up --install`. For a service endpoint using plain HTTP,
+configure a direct connection. Use HTTPS when a forward proxy is required.
+
+For a custom OAuth account, set `BASETEN_REMOTE_URL` to the account API base
+when you start or install Switch. If your CLI profile specifies an account URL,
+it must match the selected account before Switch can use the profile’s OAuth
+credential.
 
 ### Baseten authentication precedence
 
@@ -312,8 +327,7 @@ OAuth profile or API-key profile takes precedence over `global.auth.baseten`.
 API keys remain opaque; Baseten enforces their permissions and resource
 access.
 
-`global.auth.baseten` expands to `BASETEN_API_KEY`, which is a separate
-environment fallback. Switch uses it only when
+`global.auth.baseten` supplies the gateway’s environment fallback key. Switch uses it only when
 `BASETEN_SWITCH_API_KEY_FALLBACK=1` and the selected CLI profile has no usable
 credential. Store both values in the mode-0600 Switch environment file when
 you need this fallback:

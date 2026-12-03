@@ -1,5 +1,7 @@
+import CryptoKit
 import Darwin
 import Foundation
+import MachO
 
 // MARK: - Polling
 
@@ -203,6 +205,7 @@ struct CLIExecutionRequest: Equatable, Sendable {
     let arguments: [String]
     let environment: [String: String]
     let timeout: TimeInterval
+    var standardInput: Data? = nil
 }
 
 struct CLIExecutionResult: Equatable, Sendable {
@@ -289,6 +292,112 @@ private final class ProcessCompletion: @unchecked Sendable {
     }
 }
 
+struct SavedKeyCommand: Sendable {
+    let binary: URL
+    private var temporaryDirectory: URL?
+
+    static func resolve(for variant: AppVariant) -> Self? {
+        if Bundle.main.bundleURL.pathExtension == "app" {
+            guard let header = _dyld_get_image_header(0) else { return nil }
+            var size: UInt = 0
+            let identity = header.withMemoryRebound(to: mach_header_64.self, capacity: 1) {
+                getsectiondata($0, "__TEXT", "__switch_cli", &size)
+            }
+            guard let identity, size > 0,
+                  let value = String(bytes: UnsafeBufferPointer(start: identity, count: Int(size)),
+                                     encoding: .utf8) else { return nil }
+            return bundled(in: Bundle.main.bundleURL, identity: value)
+        }
+        guard let installed = BasetenSwitchState.locateBasetenSwitchBinary(variant: variant),
+              let binary = ownedCommandPath(installed) else { return nil }
+        return Self(binary: binary)
+    }
+
+    // The running app contains the digest. Keep the verified bytes private
+    // through execution, even when another account can rename the installation.
+    static func bundled(in bundle: URL, identity: String) -> Self? {
+        let parts = identity.split(whereSeparator: \.isWhitespace)
+        guard parts.count == 2, let size = Int(parts[1]), size > 0 else { return nil }
+        let source = bundle.appendingPathComponent("Contents/Helpers/baseten-switch")
+        let fd = open(source.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? file.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size == size,
+              let bytes = try? file.read(upToCount: size), bytes.count == size else { return nil }
+        let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        guard digest == parts[0] else { return nil }
+
+        let files = FileManager.default
+        guard let parent = ownedCommandPath(files.temporaryDirectory, directory: true) else { return nil }
+        let directory = parent.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        do {
+            try files.createDirectory(at: directory, withIntermediateDirectories: false,
+                                      attributes: [.posixPermissions: 0o700])
+        } catch { return nil }
+        let target = directory.appendingPathComponent("baseten-switch")
+        do {
+            try bytes.write(to: target, options: .withoutOverwriting)
+            try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: target.path)
+            if let binary = ownedCommandPath(target) {
+                return Self(binary: binary, temporaryDirectory: directory)
+            }
+        } catch {}
+        try? files.removeItem(at: directory)
+        return nil
+    }
+
+    func cleanup() {
+        if let temporaryDirectory { try? FileManager.default.removeItem(at: temporaryDirectory) }
+    }
+}
+
+private func hasNoGrantedWriteACL(_ path: String) -> Bool {
+    guard let acl = acl_get_file(path, ACL_TYPE_EXTENDED) else { return errno == ENOENT }
+    defer { acl_free(UnsafeMutableRawPointer(acl)) }
+    let writes = [ACL_WRITE_DATA, ACL_APPEND_DATA, ACL_DELETE, ACL_DELETE_CHILD, ACL_WRITE_ATTRIBUTES,
+                  ACL_WRITE_EXTATTRIBUTES, ACL_WRITE_SECURITY, ACL_CHANGE_OWNER]
+        .reduce(acl_permset_mask_t(0)) { $0 | acl_permset_mask_t($1.rawValue) }
+    var entry: acl_entry_t?
+    var cursor = ACL_FIRST_ENTRY
+    while acl_get_entry(acl, Int32(cursor.rawValue), &entry) == 0 {
+        var tag = ACL_EXTENDED_ALLOW
+        var permissions: acl_permset_mask_t = 0
+        guard let entry, acl_get_tag_type(entry, &tag) == 0,
+              acl_get_permset_mask_np(entry, &permissions) == 0 else { return false }
+        if tag == ACL_EXTENDED_ALLOW && permissions & writes != 0 { return false }
+        cursor = ACL_NEXT_ENTRY
+    }
+    return errno == EINVAL // Darwin returns EINVAL after the final entry.
+}
+
+// Return the canonical path after checking who can replace each entry.
+func ownedCommandPath(_ path: URL, directory: Bool = false) -> URL? {
+    guard let resolved = realpath(path.path, nil) else { return nil }
+    defer { free(resolved) }
+    let executable = URL(fileURLWithPath: String(cString: resolved))
+    var item = executable
+    let user = geteuid()
+    while true {
+        guard hasNoGrantedWriteACL(item.path),
+              let attrs = try? FileManager.default.attributesOfItem(atPath: item.path),
+              let owner = (attrs[.ownerAccountID] as? NSNumber)?.uint32Value,
+              owner == user || owner == 0,
+              let mode = (attrs[.posixPermissions] as? NSNumber)?.intValue else { return nil }
+        if item == executable && !directory {
+            guard attrs[.type] as? FileAttributeType == .typeRegular,
+                  mode & 0o022 == 0 else { return nil }
+        } else {
+            guard attrs[.type] as? FileAttributeType == .typeDirectory else { return nil }
+            // Sticky directories protect entries owned by this user or root.
+            if mode & 0o022 != 0 && mode & 0o1000 == 0 { return nil }
+        }
+        if item.path == "/" { return executable }
+        item.deleteLastPathComponent()
+    }
+}
+
 struct SystemCLIRunner: CLIRunning {
     private let outputLimit = 32 * 1024
 
@@ -297,6 +406,19 @@ struct SystemCLIRunner: CLIRunning {
         process.executableURL = request.binary
         process.arguments = request.arguments
         process.environment = request.environment
+        if let input = request.standardInput {
+            // Complete input before launch to avoid broken pipes or partial keys.
+            let pipe = Pipe()
+            let writer = pipe.fileHandleForWriting
+            defer { try? writer.close() }
+            let fd = writer.fileDescriptor
+            guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0,
+                  input.withUnsafeBytes({ Darwin.write(fd, $0.baseAddress, $0.count) }) == input.count else {
+                return CLIExecutionResult(status: -1, standardOutput: "",
+                                          standardError: "Could not prepare command input.", timedOut: false)
+            }
+            process.standardInput = pipe.fileHandleForReading
+        }
 
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()

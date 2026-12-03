@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strings"
 
 	"github.com/basetenlabs/baseten-switch/gateway/internal/auth"
 )
@@ -15,7 +14,7 @@ func cmdAuthAPIKey(args []string, input io.Reader, out, errOut io.Writer) int {
 		return 2
 	}
 	path, _ := resolveConfigPath()
-	var mutationErr error
+	var key string
 	if args[0] == "set" {
 		const maxInput = 4096
 		var raw []byte
@@ -33,7 +32,20 @@ func cmdAuthAPIKey(args []string, input io.Reader, out, errOut io.Writer) int {
 			fmt.Fprintln(errOut, "auth api-key: could not read API key from stdin (maximum 4096 bytes)")
 			return 1
 		}
-		mutationErr = auth.SaveSavedAPIKey(path, strings.TrimSpace(string(raw)))
+		key, err = auth.ValidateSavedAPIKey(string(raw))
+		if err != nil {
+			fmt.Fprintf(errOut, "auth api-key: %v\n", err)
+			return 1
+		}
+	}
+	router, err := inspectAuthRouter(path, true)
+	if err != nil {
+		fmt.Fprintf(errOut, "auth api-key: %v\n", err)
+		return 1
+	}
+	var mutationErr error
+	if args[0] == "set" {
+		mutationErr = auth.SaveSavedAPIKey(path, key)
 		if mutationErr == nil {
 			fmt.Fprintln(out, "Saved API key. Switch prioritizes it over Baseten CLI authentication.")
 		}
@@ -46,7 +58,7 @@ func cmdAuthAPIKey(args []string, input io.Reader, out, errOut io.Writer) int {
 	if mutationErr != nil {
 		fmt.Fprintf(errOut, "auth api-key: %v\n", mutationErr)
 	}
-	running, reloadErr := reloadRouterAuth(path)
+	running, reloadErr := reloadCredentialStore(path, true, router)
 	if reloadErr != nil {
 		fmt.Fprintf(errOut, "Stored credential result above; runtime application unconfirmed: %v. Retry 'baseten-switch auth reload'.\n", reloadErr)
 		return 1

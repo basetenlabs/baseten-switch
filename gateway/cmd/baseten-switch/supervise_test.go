@@ -28,6 +28,7 @@ import (
 // t.Setenv("BASETEN_SWITCH_MENUBAR", "") plus the runCmd/HOME/keg fixtures.
 func TestMain(m *testing.M) {
 	restoreSavedKeyStore := auth.UseFileSavedAPIKeyStoreForTesting()
+	useMemoryRouterApprovals()
 	dir, err := os.MkdirTemp("", "baseten-launchagents")
 	if err != nil {
 		panic(err)
@@ -116,6 +117,7 @@ func useFake(t *testing.T) *fakeLaunchctl {
 	f := &fakeLaunchctl{}
 	oldR, oldD := launchdRunner, launchAgentsDir
 	dir := t.TempDir()
+	t.Setenv("BASETEN_SWITCH_ENV_FILE", filepath.Join(dir, "env"))
 	launchdRunner = f
 	launchAgentsDir = func() string { return dir }
 	t.Cleanup(func() { launchdRunner, launchAgentsDir = oldR, oldD })
@@ -293,6 +295,19 @@ func TestCmdUpInstallRefusesOnConflict(t *testing.T) {
 // hermetic.
 func TestCmdUpInstallReinstallsOurLabels(t *testing.T) {
 	f := useFake(t)
+	t.Setenv("HOME", t.TempDir())
+	const selectedDestination = "https://models.example.invalid/operator"
+	const previousDestination = "https://models.example.invalid/previous"
+	envPath := filepath.Join(t.TempDir(), "env")
+	t.Setenv("BASETEN_SWITCH_ENV_FILE", envPath)
+	t.Setenv("BASETEN_BASE_URL", selectedDestination)
+	credentialPath := filepath.Join(t.TempDir(), "profile.json")
+	t.Setenv("BASETEN_SWITCH_AUTH_FILE", credentialPath)
+	t.Setenv("BASETEN_SWITCH_OAUTH_PROFILE", "service-fixture")
+	t.Setenv("BASETEN_API_KEY", "fixture-key-material")
+	if err := os.WriteFile(envPath, []byte("BASETEN_BASE_URL="+previousDestination+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	// The domain listing answers once; every later print (the
 	// post-bootout teardown polls) reads the labels as gone.
 	f.queue("print", "services = {\n\t42\t0\tco.baseten.switch.router\n\t-\t0\tco.baseten.switch.door\n}\n", nil)
@@ -336,6 +351,61 @@ func TestCmdUpInstallReinstallsOurLabels(t *testing.T) {
 	if !strings.Contains(errOut, "router: launchd-owned") || !strings.Contains(errOut, "door: launchd-owned") {
 		t.Fatalf("missing launchd-owned skip reports:\n%s", errOut)
 	}
+	routerPath := plistPathFor(launchd.RouterLabel)
+	installed, err := os.ReadFile(routerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(installed), "<key>BASETEN_BASE_URL</key>\n\t\t<string>"+selectedDestination+"</string>") ||
+		!strings.Contains(string(installed), envPath) || !strings.Contains(string(installed), credentialPath) ||
+		!strings.Contains(string(installed), "service-fixture") || strings.Contains(string(installed), "fixture-key-material") ||
+		strings.Contains(string(installed), previousDestination) {
+		t.Fatal("router service did not pin the destination and its explicit credential source")
+	}
+	t.Setenv("BASETEN_BASE_URL", "")
+	if rc, handled := upSupervised("router", launchd.RouterLabel, nil, routerHealthPath, routerHealthMarker); rc != 0 || !handled {
+		t.Fatal("ordinary start failed to reuse the installed router service")
+	}
+	after, err := os.ReadFile(routerPath)
+	if err != nil || string(after) != string(installed) {
+		t.Fatal("ordinary start replaced the installed router settings")
+	}
+
+	// Reinstall from a clean shell. Only the destination and its profile
+	// selection should be carried forward into the new service definition.
+	const envDict = "<key>EnvironmentVariables</key>\n\t<dict>"
+	withExtra := strings.Replace(string(installed), envDict, envDict+"\n<key>EXAMPLE_UNUSED</key><string>fixture</string><key>BASETEN_API_KEY</key><string>fixture</string>", 1)
+	if err := os.WriteFile(routerPath, []byte(withExtra), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(envPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"BASETEN_BASE_URL", "BASETEN_SWITCH_ENV_FILE", "BASETEN_SWITCH_OAUTH_PROFILE", "BASETEN_SWITCH_AUTH_FILE"} {
+		if err := os.Unsetenv(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, target := range []string{selectedDestination, "https://replacement.example.invalid"} {
+		if target != selectedDestination {
+			t.Setenv("BASETEN_BASE_URL", target)
+		}
+		f.queue("print", "services = {\n\t42\t0\tco.baseten.switch.router\n\t-\t0\tco.baseten.switch.door\n}\n", nil)
+		out := captureStderr(t, func() { rc = cmdUpInstall(lc) })
+		if rc != 0 {
+			t.Fatalf("reinstall failed: %s", out)
+		}
+		data, err := os.ReadFile(routerPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		settings, err := launchd.JobEnvironment(data, launchd.RouterLabel)
+		if err != nil || settings["BASETEN_BASE_URL"] != target || settings["BASETEN_SWITCH_OAUTH_PROFILE"] != "service-fixture" ||
+			settings["BASETEN_SWITCH_AUTH_FILE"] != credentialPath || settings["BASETEN_SWITCH_ENV_FILE"] != envPath ||
+			settings["EXAMPLE_UNUSED"] != "" || settings["BASETEN_API_KEY"] != "" {
+			t.Fatal("reinstall did not preserve only the selected destination and profile")
+		}
+	}
 }
 
 func TestCmdUpInstallDisabled(t *testing.T) {
@@ -349,7 +419,7 @@ func TestCmdUpInstallDisabled(t *testing.T) {
 }
 
 // TestInstallAgents pins the plist writing + bootstrap mechanics:
-// files land 0644 in the LaunchAgents dir with the important keys
+// files land in the LaunchAgents dir with the important keys
 // (including the Background Activity grouping key on BOTH agents),
 // and each label is booted out (tolerated noop when not loaded) then
 // bootstrapped into the gui domain.
@@ -363,7 +433,7 @@ func TestInstallAgents(t *testing.T) {
 		doorSpecs: []door.Config{{ListenAddr: "127.0.0.1:28081", RouterTarget: "127.0.0.1:28181"}},
 	}
 	errOut := captureStderr(t, func() {
-		if err := installAgents(lc, "/Users/x/.local/bin/baseten-switch"); err != nil {
+		if err := installAgents(lc, "/Users/x/.local/bin/baseten-switch", nil); err != nil {
 			t.Errorf("installAgents: %v", err)
 		}
 	})
@@ -390,8 +460,12 @@ func TestInstallAgents(t *testing.T) {
 		if err != nil {
 			t.Fatalf("plist not written: %v", err)
 		}
-		if st.Mode().Perm() != 0o644 {
-			t.Fatalf("plist mode = %v want 0644", st.Mode().Perm())
+		wantMode := os.FileMode(0o644)
+		if label == launchd.RouterLabel {
+			wantMode = 0o600
+		}
+		if st.Mode().Perm() != wantMode {
+			t.Fatalf("plist mode = %v, want %v", st.Mode().Perm(), wantMode)
 		}
 		b, _ := os.ReadFile(pp)
 		content := string(b)
@@ -425,7 +499,7 @@ func TestInstallAgentsNoDoorSection(t *testing.T) {
 	f.respond("bootout", "Boot-out failed: 3: No such process", errors.New("exit status 3"))
 	lc := &lifecycleConfig{path: "/tmp/gw.yaml", adminAddr: "127.0.0.1:28786"}
 	captureStderr(t, func() {
-		if err := installAgents(lc, "/x/baseten-switch"); err != nil {
+		if err := installAgents(lc, "/x/baseten-switch", nil); err != nil {
 			t.Errorf("installAgents: %v", err)
 		}
 	})

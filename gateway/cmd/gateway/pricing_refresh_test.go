@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/basetenlabs/baseten-switch/gateway/internal/auth"
 	"github.com/basetenlabs/baseten-switch/gateway/internal/pricing"
 )
 
@@ -108,6 +109,39 @@ func TestCatalogRefreshPublishesLiveSnapshotWithAPIKey(t *testing.T) {
 			"cache-restored catalog health = %+v",
 			restoredHealth,
 		)
+	}
+}
+
+func TestCatalogRedirectKeepsSavedAPIKeyAtConfiguredOrigin(t *testing.T) {
+	var otherCalls atomic.Int32
+	other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		otherCalls.Add(1)
+	}))
+	defer other.Close()
+	var catalogCalls atomic.Int32
+	catalog := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		catalogCalls.Add(1)
+		if r.Header.Get("Authorization") != "Api-Key catalog-fixture" {
+			t.Error("configured endpoint did not receive the saved key")
+		}
+		if r.URL.Path == "/v1/models" {
+			http.Redirect(w, r, "/catalog", http.StatusTemporaryRedirect)
+			return
+		}
+		http.Redirect(w, r, other.URL, http.StatusTemporaryRedirect)
+	}))
+	defer catalog.Close()
+
+	cfg := testConfig(t, catalog.URL, catalog.URL)
+	cfg.ConfigPath = filepath.Join(t.TempDir(), "gateway.yaml")
+	if err := auth.SaveSavedAPIKey(cfg.ConfigPath, "catalog-fixture"); err != nil {
+		t.Fatal(err)
+	}
+	g, admin, _ := newGateway(t, cfg)
+	defer admin.Close()
+	g.refreshCatalogOnce(context.Background())
+	if catalogCalls.Load() != 2 || otherCalls.Load() != 0 {
+		t.Fatalf("catalog requests at configured origin = %d, at other origin = %d", catalogCalls.Load(), otherCalls.Load())
 	}
 }
 

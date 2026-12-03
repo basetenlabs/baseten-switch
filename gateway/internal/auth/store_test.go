@@ -399,8 +399,8 @@ func TestLoadOAuthProfileNextToAPIKey(t *testing.T) {
 	if tok == nil || tok.AccessToken != cred.AccessToken {
 		t.Fatalf("oauth profile did not load: %+v", tok)
 	}
-	if tok.RemoteURL != "https://api.baseten.co" {
-		t.Fatalf("remote url = %q, want trailing slash trimmed", tok.RemoteURL)
+	if tok.RemoteURL != "https://api.baseten.co/" {
+		t.Fatalf("remote url = %q, want stored profile URL", tok.RemoteURL)
 	}
 	if loc == nil || loc.Account != "me" {
 		t.Fatalf("locator = %+v, want account me", loc)

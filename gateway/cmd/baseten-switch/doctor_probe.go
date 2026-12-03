@@ -9,6 +9,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/basetenlabs/baseten-switch/gateway/internal/localhttp"
 )
 
 const doctorProbeMaxTokens = 2
@@ -48,7 +50,11 @@ func doctorProbeClient(c *http.Client, target doctorProbeTarget) *doctorProbeRes
 	if shape == "" {
 		shape = "anthropic"
 	}
-	url := "http://" + target.BindAddr
+	endpoint, err := localhttp.DialAddress(target.BindAddr)
+	if err != nil {
+		return &doctorProbeResult{Error: err.Error()}
+	}
+	url := localhttp.EndpointURL(endpoint, "")
 	model := target.RequestedModel
 	if model == "" {
 		model = doctorProbeRequestModel(shape)

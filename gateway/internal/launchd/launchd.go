@@ -9,7 +9,10 @@
 package launchd
 
 import (
+	"bytes"
+	"encoding/xml"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -113,6 +116,55 @@ func xmlUnescape(s string) string {
 		"&amp;", "&", // last, so &amp;lt; round-trips
 	)
 	return r.Replace(s)
+}
+
+type plistElement struct {
+	XMLName  xml.Name
+	Text     string         `xml:",chardata"`
+	Children []plistElement `xml:",any"`
+}
+
+func (p plistElement) dictionary() (map[string]plistElement, bool) {
+	if p.XMLName != (xml.Name{Local: "dict"}) || len(p.Children)%2 != 0 {
+		return nil, false
+	}
+	entries := make(map[string]plistElement, len(p.Children)/2)
+	for i := 0; i < len(p.Children); i += 2 {
+		key := p.Children[i]
+		if _, duplicate := entries[key.Text]; duplicate || key.XMLName != (xml.Name{Local: "key"}) || len(key.Children) != 0 {
+			return nil, false
+		}
+		entries[key.Text] = p.Children[i+1]
+	}
+	return entries, true
+}
+
+// JobEnvironment extracts just the string environment of the identified job.
+func JobEnvironment(data []byte, label string) (map[string]string, error) {
+	invalid := fmt.Errorf("could not verify the installed service definition")
+	var root plistElement
+	dec := xml.NewDecoder(bytes.NewReader(data))
+	if dec.Decode(&root) != nil || dec.Decode(&struct{}{}) != io.EOF ||
+		root.XMLName != (xml.Name{Local: "plist"}) || len(root.Children) != 1 {
+		return nil, invalid
+	}
+	job, ok := root.Children[0].dictionary()
+	storedLabel := job["Label"]
+	if !ok || storedLabel.XMLName != (xml.Name{Local: "string"}) || len(storedLabel.Children) != 0 || storedLabel.Text != label {
+		return nil, invalid
+	}
+	items, ok := job["EnvironmentVariables"].dictionary()
+	if !ok {
+		return nil, invalid
+	}
+	env := make(map[string]string, len(items))
+	for key, item := range items {
+		if item.XMLName != (xml.Name{Local: "string"}) || len(item.Children) != 0 {
+			return nil, invalid
+		}
+		env[key] = item.Text
+	}
+	return env, nil
 }
 
 // ProgramBinary extracts the binary path (the first ProgramArguments

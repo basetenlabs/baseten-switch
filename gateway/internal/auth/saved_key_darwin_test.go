@@ -48,6 +48,19 @@ func TestNativeSavedAPIKeyKeychain(t *testing.T) {
 	keychain := macOSKeychain{path: keychainPath, timeout: 2 * time.Second}
 	store := keychainSavedAPIKeyStore{keychain: keychain, lockDir: filepath.Join(t.TempDir(), "locks")}
 	path := filepath.Join(t.TempDir(), "gateway.yaml")
+	t.Run("router service settings", func(t *testing.T) {
+		for _, digest := range []string{strings.Repeat("a", 64), strings.Repeat("b", 64), ""} {
+			if err := keychain.writeRouterApproval(path, digest); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := keychain.readRouterApproval(path); err != nil || got != digest {
+				t.Fatal("service approval did not round-trip")
+			}
+			if other, err := keychain.readRouterApproval(path + "-other"); err != nil || other != "" {
+				t.Fatal("service approval crossed configuration boundaries")
+			}
+		}
+	})
 	if key, err := store.Load(path); key != "" || err != nil {
 		t.Fatal("unlocked missing item did not permit normal authentication")
 	}

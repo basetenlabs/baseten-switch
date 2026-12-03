@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import ServiceManagement
 import XCTest
@@ -280,9 +281,18 @@ private final class ModelCatalogURLProtocol: URLProtocol {
     }
 }
 
-private struct LostAPIKeyResponse: SavedAPIKeyManaging {
-    func updateSavedAPIKey(_ key: String?) async throws -> AuthStatus {
-        throw URLError(.networkConnectionLost)
+private actor SavedKeyCommandRecorder: CLIRunning {
+    private let result: CLIExecutionResult
+    private(set) var requests: [CLIExecutionRequest] = []
+
+    init(status: Int32 = 0, error: String = "", timedOut: Bool = false) {
+        result = CLIExecutionResult(status: status, standardOutput: "",
+                                    standardError: error, timedOut: timedOut)
+    }
+
+    func run(_ request: CLIExecutionRequest) async -> CLIExecutionResult {
+        requests.append(request)
+        return result
     }
 }
 
@@ -290,121 +300,180 @@ final class ModelCatalogTests: XCTestCase {
     @MainActor
     func testAmbiguousSavedKeyMutationDiscardsPreviousCatalog() async {
         var status = adminSnapshot(signedIn: true, health: "ok")
-        status.capabilities.append("saved_api_key")
+        status.capabilities.append("local_saved_api_key")
         let old = catalogSnapshot(state: .ready, models: [liveModel("vendor/old")])
         let new = catalogSnapshot(state: .ready, models: [liveModel("vendor/new")])
         let workflow = RecordingAuthWorkflow(statuses: [status, status], catalogs: [old, new])
         let state = BasetenSwitchState(
-            variant: .resolve(infoDictionary: [:], environment: [:]),
-            reader: workflow, authReloader: workflow,
-            savedAPIKeyManager: LostAPIKeyResponse(), modelCatalogReader: workflow,
+            variant: .resolve(infoDictionary: [:], environment: ["BASETEN_SWITCH_GATEWAY_BIN": "/usr/bin/true"]),
+            reader: workflow, authReloader: workflow, modelCatalogReader: workflow,
+            cliRunner: SavedKeyCommandRecorder(status: -1, timedOut: true),
             loginItemService: ModelCatalogLoginItemService(), startPolling: false)
         await state.refresh()
         state.requestModelCatalogRefresh()
         await state.waitForModelCatalogRefresh()
         XCTAssertEqual(state.liveModelCatalogState, .ready(old.models))
         let error = await state.updateSavedAPIKey("synthetic-new-key")
-        XCTAssertNotNil(error)
+        XCTAssertTrue(error?.contains("auth reload") == true)
         await state.waitForModelCatalogRefresh()
         XCTAssertEqual(state.liveModelCatalogState, .ready(new.models))
     }
 
-    func testSavedAPIKeyUsesProtectedMutationAndSecretFreeReceipt() async throws {
-        ModelCatalogURLProtocol.responseData = Data("""
-        {"signed_in":true,"auth_type":"api_key","source":"saved_api_key","saved_api_key":true,"health":"ok"}
-        """.utf8)
-        ModelCatalogURLProtocol.statusCode = 200
-        ModelCatalogURLProtocol.responseDelay = 0
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.protocolClasses = [ModelCatalogURLProtocol.self]
-        let client = GatewayAPIClient(runtime: .stable(), session: URLSession(configuration: configuration))
-        let status = try await client.updateSavedAPIKey("synthetic-switch-key")
-        XCTAssertTrue(status.savedAPIKey)
-        XCTAssertEqual(status.source, "saved_api_key")
-        XCTAssertEqual(authLineLabel(auth: status), "Auth: saved Switch API key")
-        XCTAssertEqual(ModelCatalogURLProtocol.observedURL?.path, "/v1/admin/auth/api-key")
-        XCTAssertNil(ModelCatalogURLProtocol.observedURL?.query)
-        XCTAssertEqual(ModelCatalogURLProtocol.observedMethod, "PUT")
-        XCTAssertEqual(ModelCatalogURLProtocol.observedAdminHeader, "1")
-        XCTAssertEqual(ModelCatalogURLProtocol.observedTimeoutInterval, 30)
-        let body = try XCTUnwrap(ModelCatalogURLProtocol.observedBody)
-        let payload = try JSONSerialization.jsonObject(with: body) as? [String: String]
-        XCTAssertEqual(payload, ["api_key": "synthetic-switch-key"])
-
-        ModelCatalogURLProtocol.responseData = Data("{\"saved_api_key\":false}".utf8)
-        let removed = try await client.updateSavedAPIKey(nil)
-        XCTAssertFalse(removed.savedAPIKey)
-        XCTAssertEqual(ModelCatalogURLProtocol.observedMethod, "DELETE")
-        XCTAssertEqual(ModelCatalogURLProtocol.observedAdminHeader, "1")
-        XCTAssertEqual(ModelCatalogURLProtocol.observedTimeoutInterval, 30)
-        XCTAssertEqual(ModelCatalogURLProtocol.observedBody?.count ?? 0, 0)
+    @MainActor
+    func testSavedAPIKeyUsesLocalCommandAndLocallySelectedConfig() async throws {
+        var original = adminSnapshot(signedIn: false, health: "signed_out")
+        original.capabilities.append("local_saved_api_key")
+        original.configPath = "/example/reported/gateway.yaml"
+        var saved = original
+        saved.auth = AuthStatus(dict: [
+            "signed_in": true, "health": "ok", "source": "saved_api_key", "saved_api_key": true,
+        ])
+        let workflow = RecordingAuthWorkflow(statuses: [original, saved, original], catalogs: [])
+        let runner = SavedKeyCommandRecorder()
+        let config = "/example/selected/gateway.yaml"
+        let state = BasetenSwitchState(
+            variant: .resolve(infoDictionary: [:], environment: [
+                "BASETEN_SWITCH_GATEWAY_BIN": "/usr/bin/true",
+                "BASETEN_SWITCH_CONFIG_PATH": config,
+            ]),
+            reader: workflow, modelCatalogReader: workflow, cliRunner: runner,
+            loginItemService: ModelCatalogLoginItemService(), startPolling: false)
+        await state.refresh()
+        let key = "synthetic-switch-key"
+        let saveError = await state.updateSavedAPIKey(key)
+        XCTAssertNil(saveError)
+        XCTAssertEqual(state.auth?.savedAPIKey, true)
+        let removeError = await state.updateSavedAPIKey(nil)
+        XCTAssertNil(removeError)
+        XCTAssertEqual(state.auth?.savedAPIKey, false)
+        let requests = await runner.requests
+        XCTAssertEqual(requests.map(\.arguments), [["auth", "api-key", "set"], ["auth", "api-key", "remove"]])
+        XCTAssertEqual(requests.map(\.standardInput), [Data(key.utf8), Data()])
+        for request in requests {
+            XCTAssertEqual(request.binary.path, "/usr/bin/true")
+            XCTAssertEqual(request.environment["BASETEN_SWITCH_CONFIG_PATH"], config)
+            XCTAssertFalse(request.environment.values.contains(where: { $0.contains(key) }))
+        }
     }
 
-    func testSavedAPIKeyMutationOutlivesOrdinaryResourceTimeout() async throws {
-        ModelCatalogURLProtocol.responseData = Data("{\"saved_api_key\":true}".utf8)
-        ModelCatalogURLProtocol.statusCode = 200
-        ModelCatalogURLProtocol.responseDelay = 5.2
-        defer { ModelCatalogURLProtocol.responseDelay = 0 }
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 2
-        configuration.timeoutIntervalForResource = 5
-        configuration.protocolClasses = [ModelCatalogURLProtocol.self]
-        let client = GatewayAPIClient(
-            runtime: .stable(), session: URLSession(configuration: configuration))
+    func testBundledCredentialCommandPinsExecutedBytesAndCleansUp() async throws {
+        let files = FileManager.default
+        let applications = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let bundle = applications.appendingPathComponent("Example.app")
+        let helpers = bundle.appendingPathComponent("Contents/Helpers")
+        try files.createDirectory(at: helpers, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: applications) }
+        try files.setAttributes([.posixPermissions: 0o777], ofItemAtPath: applications.path)
+        let source = helpers.appendingPathComponent("baseten-switch")
+        let original = Data("#!/bin/sh\nexec /usr/bin/wc -c\n".utf8)
+        try original.write(to: source)
+        let digest = SHA256.hash(data: original).map { String(format: "%02x", $0) }.joined()
+        let identity = "\(digest) \(original.count)"
+        let command = try XCTUnwrap(SavedKeyCommand.bundled(in: bundle, identity: identity))
+        defer { command.cleanup() }
+        var replacement = original
+        replacement[0] ^= 1
+        try replacement.write(to: source)
+        XCTAssertNil(SavedKeyCommand.bundled(in: bundle, identity: identity))
+        let result = await SystemCLIRunner().run(CLIExecutionRequest(
+            binary: command.binary, arguments: ["-c"], environment: [:], timeout: 3,
+            standardInput: Data("synthetic".utf8)))
+        XCTAssertTrue(result.succeeded)
+        XCTAssertEqual(result.standardOutput.trimmingCharacters(in: .whitespacesAndNewlines), "9")
+        let directory = command.binary.deletingLastPathComponent()
+        command.cleanup()
+        XCTAssertFalse(files.fileExists(atPath: directory.path))
+    }
 
-        let status = try await client.updateSavedAPIKey("synthetic-switch-key")
-
-        XCTAssertTrue(status.savedAPIKey)
-        XCTAssertEqual(ModelCatalogURLProtocol.observedTimeoutInterval, 30)
+    func testSavedKeyCommandRejectsAReplaceablePathEntry() async throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try files.createDirectory(at: root, withIntermediateDirectories: false,
+                                  attributes: [.posixPermissions: 0o700])
+        defer { try? files.removeItem(at: root) }
+        let cli = root.appendingPathComponent("baseten-switch")
+        try Data().write(to: cli)
+        try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
+        XCTAssertNotNil(ownedCommandPath(cli))
+        try files.setAttributes([.posixPermissions: 0o777], ofItemAtPath: root.path)
+        XCTAssertNil(ownedCommandPath(root, directory: true))
+        XCTAssertNil(ownedCommandPath(cli))
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
+        let grant = await SystemCLIRunner().run(CLIExecutionRequest(
+            binary: URL(fileURLWithPath: "/bin/chmod"), arguments: ["+a", "everyone allow write", cli.path],
+            environment: [:], timeout: 3))
+        XCTAssertTrue(grant.succeeded)
+        XCTAssertNil(ownedCommandPath(cli))
     }
 
     @MainActor
-    func testSavedAPIKeyShowsSafeServerFailureAfterRefreshingState() async throws {
-        let message = "could not save API key in macOS Keychain; unlock Keychain and allow access, then retry"
-        ModelCatalogURLProtocol.responseData = try JSONSerialization.data(
-            withJSONObject: ["error": message])
-        ModelCatalogURLProtocol.statusCode = 500
-        ModelCatalogURLProtocol.responseDelay = 0
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.protocolClasses = [ModelCatalogURLProtocol.self]
-        let client = GatewayAPIClient(
-            runtime: .stable(), session: URLSession(configuration: configuration))
+    func testOlderRouterCannotEnableSavedKeyControls() async {
         var status = adminSnapshot(signedIn: true, health: "ok")
         status.capabilities.append("saved_api_key")
-        let catalog = catalogSnapshot(state: .ready, models: [liveModel("vendor/new")])
-        let workflow = RecordingAuthWorkflow(statuses: [status, status], catalogs: [catalog])
+        let runner = SavedKeyCommandRecorder()
         let state = BasetenSwitchState(
             variant: .resolve(infoDictionary: [:], environment: [:]),
-            reader: workflow, authReloader: workflow,
-            savedAPIKeyManager: client, modelCatalogReader: workflow,
+            reader: FixedModelCatalogAdminReader(snapshot: status), cliRunner: runner,
             loginItemService: ModelCatalogLoginItemService(), startPolling: false)
         await state.refresh()
-
+        XCTAssertFalse(state.canManageAPIKey)
         let error = await state.updateSavedAPIKey("synthetic-switch-key")
-        await state.waitForModelCatalogRefresh()
+        let requests = await runner.requests
+        XCTAssertEqual(error, state.savedKeyCompatibilityMessage)
+        XCTAssertTrue(error?.contains("restart") == true)
+        XCTAssertTrue(requests.isEmpty)
+    }
 
-        XCTAssertEqual(error, message)
+    func testCommandPipeDeliversCompleteKeyAndEOF() async {
+        for size in [0, 4096] {
+            let result = await SystemCLIRunner().run(CLIExecutionRequest(
+                binary: URL(fileURLWithPath: "/usr/bin/wc"), arguments: ["-c"],
+                environment: [:], timeout: 3, standardInput: Data(repeating: 0x78, count: size)))
+            XCTAssertTrue(result.succeeded)
+            XCTAssertEqual(result.standardOutput.trimmingCharacters(in: .whitespacesAndNewlines), String(size))
+        }
+    }
+
+    @MainActor
+    func testSavedKeyShowsActionableKeychainFailureWithoutRepeatingCommandOutput() async {
+        let key = "synthetic-switch-key"
+        var status = adminSnapshot(signedIn: true, health: "ok")
+        status.capabilities.append("local_saved_api_key")
+        let catalog = catalogSnapshot(state: .ready, models: [liveModel("vendor/new")])
+        let workflow = RecordingAuthWorkflow(statuses: [status, status], catalogs: [catalog])
+        let runner = SavedKeyCommandRecorder(status: 1, error: "unlock Keychain \(key)")
+        let state = BasetenSwitchState(
+            variant: .resolve(infoDictionary: [:], environment: ["BASETEN_SWITCH_GATEWAY_BIN": "/usr/bin/true"]),
+            reader: workflow, modelCatalogReader: workflow, cliRunner: runner,
+            loginItemService: ModelCatalogLoginItemService(), startPolling: false)
+        await state.refresh()
+        let error = await state.updateSavedAPIKey(key)
+        await state.waitForModelCatalogRefresh()
+        XCTAssertTrue(error?.contains("Keychain") == true)
+        XCTAssertFalse(error?.contains(key) == true)
         XCTAssertEqual(state.liveModelCatalogState, .ready(catalog.models))
         XCTAssertFalse(state.savingAPIKey)
     }
 
-    func testSavedAPIKeyDoesNotExposeInvalidServerErrors() async throws {
-        ModelCatalogURLProtocol.statusCode = 500
-        ModelCatalogURLProtocol.responseDelay = 0
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.protocolClasses = [ModelCatalogURLProtocol.self]
-        let client = GatewayAPIClient(
-            runtime: .stable(), session: URLSession(configuration: configuration))
-        for message in ["synthetic-switch-key", "unsafe\nmessage", String(repeating: "x", count: 513)] {
-            ModelCatalogURLProtocol.responseData = try JSONSerialization.data(
-                withJSONObject: ["error": message])
-            do {
-                _ = try await client.updateSavedAPIKey("synthetic-switch-key")
-                XCTFail("Expected the mutation to fail")
-            } catch {
-                XCTAssertEqual(error as? GatewayClientError, .badResponse(500))
-            }
-        }
+    @MainActor
+    func testSavedKeyRefusesGroupWritableHelper() async throws {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data().write(to: path)
+        defer { try? FileManager.default.removeItem(at: path) }
+        try FileManager.default.setAttributes([.posixPermissions: 0o775], ofItemAtPath: path.path)
+        var status = adminSnapshot(signedIn: true, health: "ok")
+        status.capabilities.append("local_saved_api_key")
+        let reader = FixedModelCatalogAdminReader(snapshot: status)
+        let runner = SavedKeyCommandRecorder()
+        let state = BasetenSwitchState(
+            variant: .resolve(infoDictionary: [:], environment: ["BASETEN_SWITCH_GATEWAY_BIN": path.path]),
+            reader: reader, cliRunner: runner, loginItemService: ModelCatalogLoginItemService(),
+            startPolling: false)
+        await state.refresh()
+        let error = await state.updateSavedAPIKey("synthetic-switch-key")
+        let requests = await runner.requests
+        XCTAssertNotNil(error)
+        XCTAssertTrue(requests.isEmpty)
     }
 
     func testModelCatalogRequestOutlivesOrdinaryAdminTimeout() async throws {

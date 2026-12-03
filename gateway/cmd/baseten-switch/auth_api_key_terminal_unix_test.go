@@ -19,6 +19,7 @@ func TestSavedAPIKeyTerminalCommandEnter(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "gateway.yaml")
 	t.Setenv("BASETEN_SWITCH_CONFIG_PATH", path)
 	t.Setenv("BASETEN_SWITCH_GATEWAY_PIDFILE", filepath.Join(t.TempDir(), "absent.pid"))
+	t.Setenv("BASETEN_SWITCH_ADMIN_ADDR", closedPortAddr(t))
 	master, slave := apiKeyTestPTY(t)
 	result := make(chan int, 1)
 	go func() { result <- cmdAuthAPIKey([]string{"set"}, slave, slave, slave) }()

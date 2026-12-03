@@ -8,20 +8,12 @@ import (
 	"testing"
 
 	"github.com/basetenlabs/baseten-switch/gateway/internal/auth"
-	"github.com/basetenlabs/baseten-switch/gateway/internal/pidfile"
 )
 
 func TestSavedAPIKeyCommandsPreserveCLIStoreAndReload(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "gateway.yaml")
-	t.Setenv("BASETEN_SWITCH_CONFIG_PATH", path)
+	path, _, posts := authReloadFixture(t, "")
 	const cliStore = `{"version":1,"profiles":{}}`
 	writeAuthJSON(t, cliStore)
-	pf := filepath.Join(t.TempDir(), "gateway.pid")
-	t.Setenv("BASETEN_SWITCH_GATEWAY_PIDFILE", pf)
-	if err := pidfile.WriteAt(pf, os.Getpid()); err != nil {
-		t.Fatal(err)
-	}
-	pids, _ := setAuthLoginSeams(t)
 	var out, errOut bytes.Buffer
 	const key = "synthetic-saved-key"
 	if code := cmdAuthAPIKey([]string{"set"}, strings.NewReader(key+"\n"), &out, &errOut); code != 0 {
@@ -36,8 +28,8 @@ func TestSavedAPIKeyCommandsPreserveCLIStoreAndReload(t *testing.T) {
 	if got, err := auth.LoadSavedAPIKey(path); err != nil || got != "" {
 		t.Fatal("saved key was not removed")
 	}
-	if len(*pids) != 2 || (*pids)[0] != os.Getpid() || (*pids)[1] != os.Getpid() {
-		t.Fatalf("reload signals = %v", *pids)
+	if *posts != 2 {
+		t.Fatalf("reloads = %d, want 2", *posts)
 	}
 	if strings.Contains(out.String()+errOut.String(), key) {
 		t.Fatal("command output exposed key")
@@ -52,6 +44,7 @@ func TestSavedAPIKeyCommandRejectsArgumentsAndInvalidInput(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "gateway.yaml")
 	t.Setenv("BASETEN_SWITCH_CONFIG_PATH", path)
 	t.Setenv("BASETEN_SWITCH_GATEWAY_PIDFILE", filepath.Join(t.TempDir(), "gateway.pid"))
+	t.Setenv("BASETEN_SWITCH_ADMIN_ADDR", closedPortAddr(t))
 	for _, tc := range []struct {
 		name  string
 		args  []string
@@ -79,22 +72,15 @@ func TestSavedAPIKeyCommandRejectsArgumentsAndInvalidInput(t *testing.T) {
 }
 
 func TestSavedAPIKeyCommandReloadsAfterStorageFailure(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "gateway.yaml")
-	t.Setenv("BASETEN_SWITCH_CONFIG_PATH", path)
-	pf := filepath.Join(t.TempDir(), "gateway.pid")
-	t.Setenv("BASETEN_SWITCH_GATEWAY_PIDFILE", pf)
-	if err := pidfile.WriteAt(pf, os.Getpid()); err != nil {
-		t.Fatal(err)
-	}
+	path, _, posts := authReloadFixture(t, "")
 	if err := os.Mkdir(path+".api-key", 0700); err != nil {
 		t.Fatal(err)
 	}
-	pids, _ := setAuthLoginSeams(t)
 	var out, errOut bytes.Buffer
 	if code := cmdAuthAPIKey([]string{"set"}, strings.NewReader("synthetic-new-key"), &out, &errOut); code != 1 {
 		t.Fatalf("set = %d, want storage failure", code)
 	}
-	if len(*pids) != 1 || (*pids)[0] != os.Getpid() {
+	if *posts != 1 {
 		t.Fatal("failed mutation did not reconcile router auth")
 	}
 	if strings.Contains(out.String(), "Saved API key") || strings.Contains(out.String()+errOut.String(), "synthetic-new-key") {
@@ -181,6 +167,7 @@ func TestRemovingSavedAPIKeyRestoresCLIProfile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "gateway.yaml")
 	t.Setenv("BASETEN_SWITCH_CONFIG_PATH", path)
 	t.Setenv("BASETEN_SWITCH_GATEWAY_PIDFILE", filepath.Join(t.TempDir(), "gateway.pid"))
+	t.Setenv("BASETEN_SWITCH_ADMIN_ADDR", closedPortAddr(t))
 	writeAuthJSON(t, `{"version":1,"current":"example-profile","profiles":{"example-profile":{"remote_url":"https://api.baseten.co","auth_type":"api_key","api_key":"synthetic-cli-key"}}}`)
 	if err := auth.SaveSavedAPIKey(path, "synthetic-saved-key"); err != nil {
 		t.Fatal(err)

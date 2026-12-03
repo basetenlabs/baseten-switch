@@ -288,10 +288,10 @@ baseten-switch auth api-key set < /path/to/key-file
 baseten-switch auth api-key remove
 ```
 
-On macOS, Switch stores the key in Keychain, separately from Baseten CLI
-credentials, with a distinct entry for each configuration path. Existing
-owner-only `.api-key` files migrate to Keychain; Switch verifies the stored key
-before removing the file. Other operating systems retain the owner-only file
+On macOS, the app and CLI manage the saved key in your login Keychain, separately
+from Baseten CLI credentials, with a distinct entry for each configuration path.
+Switch migrates existing owner-only `.api-key` files to Keychain and verifies the
+stored key before removing the file. Other operating systems retain the owner-only file
 beside the configuration. Keys are never included in gateway YAML or status
 responses.
 
@@ -389,11 +389,14 @@ manual action required in macOS System Settings.
 
 ## Privacy and trust
 
-Baseten Switch binds its services to the local loopback interface. It receives
-harness requests and credentials because it is in the selected request path.
-Request content leaves the machine only for the upstream chosen by the active
-routing policy. Baseten credentials go only to Baseten, and native credentials
-go only to their matching native provider.
+The default Switch configuration binds its services to the local loopback
+interface. Switch receives harness requests and credentials when it is in the
+selected request path.
+By default, Switch sends Baseten credentials to Baseten and native credentials
+to their matching provider. If you configure a custom provider URL, that endpoint
+receives requests and credentials for its route. A custom OAuth account URL
+receives refresh tokens for profiles configured for that account. See the
+[configuration reference](config/schema.md#custom-provider-and-account-urls).
 
 Baseten-routed inference requests identify Switch and its version in the
 standard `User-Agent` header and `X-Baseten-Switch-Version`. Switch does not

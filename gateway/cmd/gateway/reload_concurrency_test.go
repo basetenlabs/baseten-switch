@@ -232,7 +232,7 @@ func TestReloadRetiresListenerBeforePublishingConfig(t *testing.T) {
 
 func writeKeepAliveRequest(t *testing.T, conn net.Conn) {
 	t.Helper()
-	if _, err := fmt.Fprint(conn, "GET /healthz HTTP/1.1\r\nHost: test\r\nConnection: keep-alive\r\n\r\n"); err != nil {
+	if _, err := fmt.Fprint(conn, "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n"); err != nil {
 		t.Fatal(err)
 	}
 }

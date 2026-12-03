@@ -80,8 +80,8 @@ func (e *APIKeyProfileError) Is(target error) bool { return target == ErrAPIKeyP
 // from the baseten CLI's auth.json and/or system keyring. TokenType is empty
 // when the stored credential does not carry it; oauth2 clients treat empty
 // as Bearer. RemoteURL is the profile's stored remote_url from auth.json
-// (empty for keyring-only loads); token refresh prefers it over
-// BASETEN_REMOTE_URL / the default host.
+// (empty for keyring-only loads). It must match the configured account URL
+// before the credential can be used.
 type StoredToken struct {
 	AccessToken  string
 	RefreshToken string
@@ -263,13 +263,12 @@ func LoadDetailed(profile string) (*StoredToken, *SaveLocator, error) {
 		return nil, nil, &APIKeyProfileError{Profile: name, Key: key}
 	}
 
-	remote := strings.TrimRight(p.RemoteURL, "/")
 	// Keyring first.
 	if value, err := keyringGet(keyringService, name); err == nil {
 		var s storedOAuthCredential
 		if err := json.Unmarshal([]byte(value), &s); err == nil && s.AccessToken != "" {
 			tok := storedCredentialToToken(&s)
-			tok.RemoteURL = remote
+			tok.RemoteURL = p.RemoteURL
 			return tok, &SaveLocator{
 				Service: keyringService,
 				Account: name,
@@ -280,7 +279,7 @@ func LoadDetailed(profile string) (*StoredToken, *SaveLocator, error) {
 	// Plaintext fallback in auth.json.
 	if p.InsecureOAuthCredential != nil && p.InsecureOAuthCredential.AccessToken != "" {
 		tok := storedCredentialToToken(p.InsecureOAuthCredential)
-		tok.RemoteURL = remote
+		tok.RemoteURL = p.RemoteURL
 		return tok, &SaveLocator{
 			Service: keyringService,
 			Account: name,

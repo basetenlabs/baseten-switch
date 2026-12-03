@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -33,16 +35,35 @@ func CredFingerprint(refreshToken string) string {
 	return hex.EncodeToString(sum[:8])
 }
 
-// apiHostFromRemote translates a profile's stored remote_url (the app URL
-// the baseten CLI records, e.g. https://app.baseten.co) into the management
-// API base URL that serves the OAuth token endpoints. The public production
-// app host maps to the public production API host. Any other value, including
-// an API host or test server, passes through unchanged.
-func apiHostFromRemote(remote string) string {
-	if remote == "https://app.baseten.co" {
-		return "https://api.baseten.co"
+// accountAPIBase validates the account URL and maps the production app to
+// its API. A custom base can include a path prefix.
+func accountAPIBase(raw string) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimRight(raw, "/"))
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" ||
+		u.User != nil || u.RawQuery != "" || u.ForceQuery || strings.Contains(raw, "#") {
+		return nil, errors.New("account URL must be an HTTP(S) base URL without user information, query or fragment")
 	}
-	return remote
+	if u.EscapedPath() == "" && sameHTTPOrigin(u, &url.URL{Scheme: "https", Host: "app.baseten.co"}) {
+		return url.Parse(DefaultRemoteURL)
+	}
+	return u, nil
+}
+
+func confirmedAccountBase(host, profileRemote string) (string, error) {
+	if host == "" {
+		host = DefaultRemoteURL
+	}
+	base, err := accountAPIBase(host)
+	if err != nil {
+		return "", err
+	}
+	if profileRemote != "" {
+		profileBase, err := accountAPIBase(profileRemote)
+		if err != nil || !sameHTTPOrigin(base, profileBase) || profileBase.EscapedPath() != base.EscapedPath() {
+			return "", fmt.Errorf("OAuth profile account URL does not match the configured account URL. Select a matching profile or set %s for the intended account", RemoteURLEnv)
+		}
+	}
+	return base.String(), nil
 }
 
 // CachingTokenSource wraps an oauth2.TokenSource and persists refreshed tokens
@@ -197,26 +218,27 @@ func httpClientWithLoader(
 	if forceRefresh {
 		initial.Expiry = time.Now().Add(-time.Minute)
 	}
-	// Token refresh targets the profile's stored remote_url when present;
-	// the caller-provided host (BASETEN_REMOTE_URL, then the default) is
-	// only the fallback. This keeps refresh pointed at the host that
-	// minted the credential rather than whatever the process env says.
-	// The stored value is the app URL (https://app.baseten.co), which the
-	// token endpoints do not live on; translate it to the API host.
-	refreshHost := host
-	if stored.RemoteURL != "" {
-		refreshHost = apiHostFromRemote(stored.RemoteURL)
+	refreshHost, err := confirmedAccountBase(host, stored.RemoteURL)
+	if err != nil {
+		return nil, nil, "", err
 	}
 	cfg := OAuthConfig(refreshHost)
-	// Bound the refresh round trips: oauth2 performs them with the
-	// context's HTTP client, which defaults to http.DefaultClient (no
-	// timeout). Injecting a client carrying only a Timeout bounds every
-	// token-endpoint round trip (the TokenSource below reads this same
-	// context client). It does NOT bound the client returned by NewClient
-	// on its own: see the client.Timeout = 0 reset below.
-	if ctx.Value(oauth2.HTTPClient) == nil {
-		ctx = context.WithValue(ctx, oauth2.HTTPClient, &http.Client{Timeout: refreshHTTPTimeout})
+	refreshClient := http.Client{Timeout: refreshHTTPTimeout}
+	if supplied, ok := ctx.Value(oauth2.HTTPClient).(*http.Client); ok && supplied != nil {
+		refreshClient = *supplied
 	}
+	// NewClient inherits this policy for bearer requests as well as refreshes.
+	callerRedirect := refreshClient.CheckRedirect
+	refreshClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if err := CheckSameOriginRedirect(req, via); err != nil {
+			return err
+		}
+		if callerRedirect != nil {
+			return callerRedirect(req, via)
+		}
+		return nil
+	}
+	ctx = context.WithValue(ctx, oauth2.HTTPClient, &refreshClient)
 	base := cfg.TokenSource(ctx, initial)
 	caching := &CachingTokenSource{Base: base, Locator: loc, Notify: notify, Current: stored}
 	reuse := oauth2.ReuseTokenSource(initial, caching)

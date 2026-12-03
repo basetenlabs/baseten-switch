@@ -3,19 +3,16 @@ package gateway
 import (
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/basetenlabs/baseten-switch/gateway/internal/config"
 	"github.com/basetenlabs/baseten-switch/gateway/internal/modelmeta"
-	"github.com/basetenlabs/baseten-switch/gateway/internal/pidfile"
 	"github.com/basetenlabs/baseten-switch/gateway/internal/pricing"
 	"github.com/basetenlabs/baseten-switch/gateway/internal/telemetry"
 	"github.com/basetenlabs/baseten-switch/gateway/internal/version"
@@ -56,7 +53,6 @@ func (g *Gateway) registerAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/admin/requests", g.adminRequests)
 	mux.HandleFunc("/v1/admin/auth/reload", g.handleAuthReload)
 	mux.HandleFunc("/v1/admin/auth/status", g.handleAuthStatus)
-	mux.HandleFunc("/v1/admin/auth/api-key", g.handleSavedAPIKey)
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -81,85 +77,18 @@ func (g *Gateway) adminHealthz(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *Gateway) adminConfig(w http.ResponseWriter, r *http.Request) {
-	switch r.Method {
-	case http.MethodGet:
-		f, err := config.Load(g.activeConfigPath())
-		if err != nil {
-			g.reject(w, 500, "load config: "+err.Error())
-			return
-		}
-		writeJSON(w, 200, f)
-	case http.MethodPut:
-		var f config.File
-		dec := json.NewDecoder(r.Body)
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&f); err != nil {
-			g.reject(w, 400, "decode body: "+err.Error())
-			return
-		}
-		if err := dec.Decode(&struct{}{}); err != io.EOF {
-			if err == nil {
-				err = fmt.Errorf("multiple JSON values are not supported")
-			}
-			g.reject(w, 400, "decode body: "+err.Error())
-			return
-		}
-		if err := ValidateConfigFile(&f); err != nil {
-			g.reject(w, 400, "invalid config: "+err.Error())
-			return
-		}
-		active, err := config.Load(g.activeConfigPath())
-		if err != nil {
-			g.reject(w, 500, "load active config: "+err.Error())
-			return
-		}
-		if err := validateAdminTraceCaptureMutation(active, &f); err != nil {
-			g.reject(w, 403, err.Error())
-			return
-		}
-		if err := config.Save(g.activeConfigPath(), &f); err != nil {
-			g.reject(w, 500, "save config: "+err.Error())
-			return
-		}
-		applyConfigEnv(&f)
-		// Trigger an in-process rebind rather than relying on an
-		// external SIGHUP round-trip. reloadConfig re-reads the file
-		// we just saved.
-		g.reloadConfig()
-		writeJSON(w, 200, f)
-	default:
-		g.reject(w, 405, "method not allowed")
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		g.reject(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
 	}
-}
-
-// validateAdminTraceCaptureMutation keeps the unauthenticated loopback admin
-// surface from increasing content-capture scope. Activation and allowlist
-// expansion require a typed local CLI action or an exact local file edit.
-func validateAdminTraceCaptureMutation(active, proposed *config.File) error {
-	current, err := config.ResolveTraceCapture(active)
+	f, err := config.Load(g.activeConfigPath())
 	if err != nil {
-		return fmt.Errorf("active trace capture policy is invalid")
+		g.reject(w, http.StatusInternalServerError, "could not read configuration")
+		return
 	}
-	next, err := config.ResolveTraceCapture(proposed)
-	if err != nil {
-		return fmt.Errorf("invalid trace capture policy: %w", err)
-	}
-	if !current.Enabled && next.Enabled {
-		return fmt.Errorf("trace capture cannot be enabled through the administration API; use a local CLI command or edit gateway.yaml")
-	}
-	if !next.Enabled {
-		return nil
-	}
-	allowed := make(map[string]struct{}, len(current.Clients))
-	for _, client := range current.Clients {
-		allowed[client] = struct{}{}
-	}
-	for _, client := range next.Clients {
-		if _, ok := allowed[client]; !ok {
-			return fmt.Errorf("trace capture client allowlist cannot be expanded through the administration API; use a local CLI command or edit gateway.yaml")
-		}
-	}
-	return nil
+	f.RedactLiteralCredentials()
+	writeJSON(w, http.StatusOK, f)
 }
 
 // activeConfigPath returns the path the gateway is currently reading
@@ -172,25 +101,6 @@ func (g *Gateway) activeConfigPath() string {
 		return cfg.ConfigPath
 	}
 	return config.DefaultPath()
-}
-
-// applyConfigEnv expands global.auth values and exports them to the
-// process environment. Shared by the admin config PUT path and, via
-// applyGlobalAuth, by startup and SIGHUP reload.
-func applyConfigEnv(f *config.File) {
-	for k, v := range f.Global.Auth {
-		if v != "" {
-			expanded := config.Expand(v)
-			if expanded != "" {
-				switch k {
-				case "baseten":
-					os.Setenv("BASETEN_API_KEY", expanded)
-				case "anthropic":
-					os.Setenv("ANTHROPIC_API_KEY", expanded)
-				}
-			}
-		}
-	}
 }
 
 // familyRepresentativeIDs maps each configurable family to a representative
@@ -778,7 +688,7 @@ func (g *Gateway) adminStatus(w http.ResponseWriter, r *http.Request) {
 		for _, c := range state.file.Clients {
 			resolved := ""
 			if c.AuthToken != nil {
-				resolved = config.Expand(c.AuthToken.Value)
+				resolved = runtimeCfg.savedEnv.Expand(c.AuthToken.Value)
 			}
 			rcEff, ok := runtimeByName[c.Name]
 			if !ok {
@@ -900,7 +810,7 @@ func (g *Gateway) adminStatus(w http.ResponseWriter, r *http.Request) {
 		reloadState = "pending"
 	}
 	globalEnabled := false
-	capabilities := []string{"global_routing", "fallback_policy", "saved_api_key"}
+	capabilities := []string{"global_routing", "fallback_policy", LocalSavedAPIKeyCapability}
 	fallbackPolicy := config.ResolveFallbackPolicy(nil)
 	if state.file != nil {
 		if state.file.Global.RoutingEnabled != nil {
@@ -1073,52 +983,32 @@ func (g *Gateway) boundByName() map[string]bool {
 }
 
 func (g *Gateway) adminSecrets(w http.ResponseWriter, r *http.Request) {
-	envPath, pathErr := g.adminEnvFilePath()
-	if pathErr != nil {
-		g.reject(w, 403, pathErr.Error())
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		g.reject(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	switch r.Method {
-	case http.MethodGet:
-		f, err := config.Load(g.activeConfigPath())
-		if err != nil {
-			g.reject(w, 500, "load config: "+err.Error())
-			return
-		}
-		names := f.CollectPlaceholders()
-		out := make([]config.SecretEntry, 0, len(names))
-		for _, n := range names {
-			out = append(out, config.SecretEntry{
-				Name:     n,
-				Resolved: os.Getenv(n) != "",
-			})
-		}
-		writeJSON(w, 200, out)
-	case http.MethodPut:
-		var body struct {
-			Name  string `json:"name"`
-			Value string `json:"value"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			g.reject(w, 400, "decode body: "+err.Error())
-			return
-		}
-		env, _ := config.LoadEnvFile(envPath)
-		env[body.Name] = body.Value
-		if err := config.SaveEnvFile(envPath, env); err != nil {
-			g.reject(w, 500, "save env: "+err.Error())
-			return
-		}
-		os.Setenv(body.Name, body.Value)
-		writeJSON(w, 200, map[string]any{"ok": true, "name": body.Name})
-	default:
-		g.reject(w, 405, "method not allowed")
+	if _, err := g.adminEnvFilePath(); err != nil {
+		g.reject(w, http.StatusForbidden, err.Error())
+		return
 	}
+	f, err := config.Load(g.activeConfigPath())
+	if err != nil {
+		g.reject(w, http.StatusInternalServerError, "could not read configuration")
+		return
+	}
+	names := f.CollectPlaceholders()
+	saved := g.runtimeConfig().savedEnv
+	out := make([]config.SecretEntry, 0, len(names))
+	for _, name := range names {
+		out = append(out, config.SecretEntry{Name: name, Resolved: saved.Value(name) != ""})
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // adminEnvFilePath honors BASETEN_SWITCH_ENV_FILE for every runtime. Preview additionally
 // requires the exact private env file beside its active config. This prevents a
-// misconfigured or symlinked Preview admin endpoint from reading or replacing
+// misconfigured or symlinked Preview admin endpoint from reading
 // Stable's ~/.config/baseten-switch/env.
 func (g *Gateway) adminEnvFilePath() (string, error) {
 	path := config.EnvFilePath()
@@ -1194,21 +1084,4 @@ func (g *Gateway) adminTelemetry(w http.ResponseWriter, r *http.Request) {
 		events = []telemetry.EventV1{}
 	}
 	writeJSON(w, 200, events)
-}
-
-func (g *Gateway) handleSIGHUP() {
-	pid, err := pidfile.ReadFrom(g.runtimeConfig().PidFile)
-	if err != nil || pid <= 0 {
-		return
-	}
-	if pid == os.Getpid() {
-		// In-process: reload env file into our own os.Environ.
-		loadDotEnv()
-		return
-	}
-	p, err := os.FindProcess(pid)
-	if err != nil {
-		return
-	}
-	_ = p.Signal(syscall.SIGHUP)
 }

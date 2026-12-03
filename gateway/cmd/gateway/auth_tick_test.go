@@ -13,16 +13,118 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/basetenlabs/baseten-switch/gateway/internal/auth"
 	"github.com/basetenlabs/baseten-switch/gateway/internal/proxy"
 
+	"github.com/zalando/go-keyring"
 	"golang.org/x/oauth2"
-	"time"
 )
+
+func TestAuthTickConfirmsKeyringProfileAccount(t *testing.T) {
+	// The keyring mock is process-global and has no restore operation.
+	const child = "BASETEN_SWITCH_TEST_MEMORY_KEYRING"
+	if os.Getenv(child) != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$")
+		cmd.Env = append(os.Environ(), child+"=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("keyring fixture: %v\n%s", err, out)
+		}
+		return
+	}
+	keyring.MockInit()
+	dir := t.TempDir()
+	t.Setenv("BASETEN_SWITCH_CONFIG_PATH", filepath.Join(dir, "gateway.yaml"))
+	t.Setenv("BASETEN_SWITCH_ENV_FILE", filepath.Join(dir, "env"))
+	t.Setenv("BASETEN_SWITCH_AUTH_NO_KEYRING", "")
+	t.Setenv("BASETEN_SWITCH_OAUTH_PROFILE", "")
+	t.Setenv("BASETEN_SWITCH_API_KEY_FALLBACK", "")
+	t.Setenv(auth.RemoteURLEnv, "")
+
+	const token = "fixture-refresh"
+	var received atomic.Int32
+	account := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received.Add(1)
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/users/auth/device/token" ||
+			r.PostFormValue("grant_type") != "refresh_token" || r.PostFormValue("refresh_token") != token {
+			t.Error("expected the profile's refresh grant at its configured account")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"access_token":"renewed-access","expires_in":3600}`)
+	}))
+	t.Cleanup(account.Close)
+	var alternateHits atomic.Int32
+	alternate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		alternateHits.Add(1)
+	}))
+	t.Cleanup(alternate.Close)
+	credential := fmt.Sprintf(`{"access_token":"previous-access","refresh_token":%q,"expiry":"2000-01-01T00:00:00Z"}`, token)
+	for _, tc := range []struct {
+		name, selected, launchURL, storedURL, reloadURL string
+		admitted, wantRefresh                           bool
+	}{
+		{name: "current profile without confirmation", storedURL: account.URL},
+		{name: "named profile without confirmation", selected: "sample", storedURL: account.URL},
+		{name: "confirmed custom account", selected: "sample", launchURL: account.URL, storedURL: account.URL, admitted: true, wantRefresh: true},
+		{name: "named profile without metadata", selected: "sample", launchURL: account.URL, admitted: true, wantRefresh: true},
+		{name: "account changes before reload", selected: "sample", launchURL: account.URL, storedURL: account.URL, reloadURL: alternate.URL, admitted: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(auth.RemoteURLEnv, tc.launchURL)
+			t.Setenv("BASETEN_SWITCH_OAUTH_PROFILE", tc.selected)
+			path := filepath.Join(t.TempDir(), "auth.json")
+			t.Setenv("BASETEN_SWITCH_AUTH_FILE", path)
+			writeMetadata := func(remote string) {
+				current := "sample"
+				if tc.selected != "" {
+					current = "other"
+				}
+				metadata := fmt.Sprintf(`{"current":%q,"profiles":{"sample":{"auth_type":"oauth","remote_url":%q},"other":{"auth_type":"api_key"}}}`, current, remote)
+				if err := os.WriteFile(path, []byte(metadata), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.storedURL != "" {
+				writeMetadata(tc.storedURL)
+			}
+			if err := keyring.Set("baseten-profile", "sample", credential); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadConfig()
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := received.Load()
+			g := newAuthReloadTestGateway(t, cfg)
+			if _, ok := g.basetenProfileAuth(); ok != tc.admitted {
+				t.Fatalf("profile available at startup = %t, want %t", ok, tc.admitted)
+			}
+			if tc.reloadURL != "" {
+				writeMetadata(tc.reloadURL)
+			}
+			if rec := authReloadRequest(t, g, http.MethodPost, nil); rec.Code != http.StatusOK {
+				t.Fatalf("reload returned %d", rec.Code)
+			}
+			if _, ok := g.basetenProfileAuth(); ok != tc.wantRefresh {
+				t.Fatalf("profile available after reload = %t, want %t", ok, tc.wantRefresh)
+			}
+			g.authTickOnce()
+			var wantRequests int32
+			if tc.wantRefresh {
+				wantRequests = 1
+			}
+			if got := received.Load() - before; got != wantRequests || alternateHits.Load() != 0 {
+				t.Fatalf("account requests = %d, want %d; alternate requests = %d, want 0", got, wantRequests, alternateHits.Load())
+			}
+		})
+	}
+}
 
 // shrinkAuthTick shrinks the tick cadences for one test. Must run before
 // start(t, g): the tick goroutine reads the vars when arming its timer.
@@ -65,6 +167,7 @@ func TestAuthTickFlagsDeadCredentialWhileIdle(t *testing.T) {
 	cfg.BasetenKey = ""
 	cfg.APIKeyFallback = false
 	cfg.OAuthProfile = "p"
+	cfg.OAuthHost = tokenSrv.srv.URL
 	writeOAuthProfile(t, tokenSrv.srv.URL, "rt-dead")
 	shrinkAuthTick(t, 20*time.Millisecond, 20*time.Millisecond)
 
@@ -122,6 +225,7 @@ func TestAuthTickSelfHealsAfterRelogin(t *testing.T) {
 	cfg.BasetenKey = ""
 	cfg.APIKeyFallback = false
 	cfg.OAuthProfile = "p"
+	cfg.OAuthHost = tokenSrv.srv.URL
 	writeOAuthProfile(t, tokenSrv.srv.URL, "rt-dead")
 	shrinkAuthTick(t, 20*time.Millisecond, 20*time.Millisecond)
 
@@ -171,6 +275,7 @@ func TestAuthTickKeepsValidTokenUntouched(t *testing.T) {
 	cfg.BasetenKey = ""
 	cfg.APIKeyFallback = false
 	cfg.OAuthProfile = "p"
+	cfg.OAuthHost = tokenSrv.srv.URL
 	writeOAuthProfileExpiry(t, tokenSrv.srv.URL, "rt-live", time.Now().Add(time.Hour))
 	shrinkAuthTick(t, 20*time.Millisecond, 20*time.Millisecond)
 
@@ -230,6 +335,7 @@ func TestNoteAuthRefreshLineageGuards(t *testing.T) {
 	cfg.BasetenKey = ""
 	cfg.APIKeyFallback = false
 	cfg.OAuthProfile = "p"
+	cfg.OAuthHost = tokenSrv.srv.URL
 	writeOAuthProfileExpiry(t, tokenSrv.srv.URL, "rt-live", time.Now().Add(time.Hour))
 
 	g, adminL, _ := newGateway(t, cfg, resolvedAnthropicBaseten(t))
@@ -307,6 +413,7 @@ func TestAuthRotatedDeathDoesNotFlapHealth(t *testing.T) {
 	cfg.BasetenKey = ""
 	cfg.APIKeyFallback = false
 	cfg.OAuthProfile = "p"
+	cfg.OAuthHost = tokenSrv.srv.URL
 	writeOAuthProfile(t, tokenSrv.srv.URL, "rt-0")
 	shrinkAuthTick(t, 20*time.Millisecond, 20*time.Millisecond)
 
@@ -366,6 +473,7 @@ func TestAuthDeadCadenceEngagesOnRequestDiscoveredDeath(t *testing.T) {
 	cfg.BasetenKey = ""
 	cfg.APIKeyFallback = false
 	cfg.OAuthProfile = "p"
+	cfg.OAuthHost = tokenSrv.srv.URL
 	writeOAuthProfile(t, tokenSrv.srv.URL, "rt-dead")
 	shrinkAuthTick(t, time.Hour, 25*time.Millisecond)
 
@@ -411,6 +519,7 @@ func TestAuthTickSignedOutWatchesForFirstLogin(t *testing.T) {
 	cfg.BasetenKey = ""
 	cfg.APIKeyFallback = false
 	cfg.OAuthProfile = "p"
+	cfg.OAuthHost = tokenSrv.srv.URL
 	// Deliberately no credential written: the auth file does not exist.
 	shrinkAuthTick(t, time.Hour, 25*time.Millisecond)
 
@@ -440,6 +549,7 @@ func TestAuthTickAPIKeyCredentialTransitions(t *testing.T) {
 	cfg.BasetenKey = ""
 	cfg.APIKeyFallback = false
 	cfg.OAuthProfile = "p"
+	cfg.OAuthHost = tokenSrv.srv.URL
 
 	assertSelection := func(t *testing.T, g *Gateway, wantMode proxy.UpstreamAuthMode, wantKey string, wantOK bool) {
 		t.Helper()

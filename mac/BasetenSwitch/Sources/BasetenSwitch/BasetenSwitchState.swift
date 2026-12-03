@@ -144,7 +144,6 @@ final class BasetenSwitchState: ObservableObject {
 
     private let reader: any AdminStatusReading
     private let authReloader: any AuthReloading
-    private let savedAPIKeyManager: any SavedAPIKeyManaging
     private let modelCatalogReader: any ModelCatalogReading
     private let reasoningPreflightReader: any ReasoningPreflightReading
     private let cliRunner: any CLIRunning
@@ -230,7 +229,6 @@ final class BasetenSwitchState: ObservableObject {
     init(variant: AppVariant = .current(),
          reader: (any AdminStatusReading)? = nil,
          authReloader: (any AuthReloading)? = nil,
-         savedAPIKeyManager: (any SavedAPIKeyManaging)? = nil,
          modelCatalogReader: (any ModelCatalogReading)? = nil,
          reasoningPreflightReader: (any ReasoningPreflightReading)? = nil,
          cliRunner: any CLIRunning = SystemCLIRunner(),
@@ -253,7 +251,6 @@ final class BasetenSwitchState: ObservableObject {
         let apiClient = GatewayAPIClient(runtime: variant.runtime)
         self.reader = reader ?? apiClient
         self.authReloader = authReloader ?? apiClient
-        self.savedAPIKeyManager = savedAPIKeyManager ?? apiClient
         self.modelCatalogReader = modelCatalogReader ?? apiClient
         self.reasoningPreflightReader = reasoningPreflightReader ?? apiClient
         self.cliRunner = cliRunner
@@ -315,7 +312,6 @@ final class BasetenSwitchState: ObservableObject {
         let reader = GatewayAPIClient(runtime: variant.runtime)
         self.reader = reader
         authReloader = reader
-        savedAPIKeyManager = reader
         modelCatalogReader = reader
         reasoningPreflightReader = reader
         cliRunner = SystemCLIRunner()
@@ -2283,31 +2279,71 @@ final class BasetenSwitchState: ObservableObject {
 
     // MARK: - Supporting actions
 
+    private static let savedKeyRouterUpdate = "Update and restart the gateway to change the saved API key."
+
+    var savedKeyCompatibilityMessage: String? {
+        guard variant.channel == .stable, gatewayUp,
+              routingSnapshot?.capabilities.contains("local_saved_api_key") == false else { return nil }
+        return Self.savedKeyRouterUpdate
+    }
+
     var canManageAPIKey: Bool {
-        variant.channel == .stable && gatewayUp && !snapshotIsStale
-            && canMutate && !savingAPIKey
-            && routingSnapshot?.capabilities.contains("saved_api_key") == true
+        variant.channel == .stable && gatewayUp && canMutate && !savingAPIKey
+            && savedKeyCompatibilityMessage == nil
     }
 
     func updateSavedAPIKey(_ key: String?) async -> String? {
-        guard canManageAPIKey else { return "The gateway is unavailable for authentication changes." }
+        guard canManageAPIKey, let mutationCoordinator else {
+            return savedKeyCompatibilityMessage ?? "The gateway is unavailable for authentication changes."
+        }
+        if let key, key.utf8.count > 4096 {
+            return "Enter an API key of 4096 bytes or fewer."
+        }
         savingAPIKey = true
         defer { savingAPIKey = false }
-        invalidateModelCatalog()
-        do {
-            let receipt = try await savedAPIKeyManager.updateSavedAPIKey(key)
-            await refreshAfterMutation()
-            ensureModelCatalogLoaded()
-            if receipt.savedAPIKey != (key != nil) || (key != nil && !receipt.signedIn) {
-                return "The saved key could not be loaded. Replace or remove it to continue."
-            }
-            return nil
-        } catch {
-            await refreshAfterMutation()
-            ensureModelCatalogLoaded()
-            return (error as? SavedAPIKeyMutationError)?.message
-                ?? "Could not confirm the API key change. Check the current authentication status and try again."
+        let variant = self.variant
+        let command = await Task.detached { SavedKeyCommand.resolve(for: variant) }.value
+        guard let command else {
+            return "Reinstall Baseten Switch to verify its credential command, or use a trusted copy of baseten-switch auth api-key in Terminal."
         }
+        defer { command.cleanup() }
+        invalidateModelCatalog()
+        // A network-reported config path must never select the credential store.
+        let environment = allowlistedCLIEnvironment(
+            overrides: cliEnvironmentOverrides(configPath: "", variant: variant))
+        let result = await mutationCoordinator.perform(CLIExecutionRequest(
+            binary: command.binary,
+            arguments: ["auth", "api-key", key == nil ? "remove" : "set"],
+            environment: environment,
+            timeout: 30,
+            standardInput: key.map { Data($0.utf8) } ?? Data()))
+        await refreshAfterMutation()
+        ensureModelCatalogLoaded()
+        if !result.succeeded {
+            if result.standardError.contains("restart the router before changing") {
+                return Self.savedKeyRouterUpdate
+            }
+            if result.standardError.contains("unlock Keychain") {
+                return "Unlock your login Keychain, allow access, and try again."
+            }
+            if result.standardError.contains("storage limit") {
+                return "This key exceeds the macOS Keychain storage limit."
+            }
+            if result.standardError.contains("without whitespace or control characters") {
+                return "Enter a nonempty API key without spaces or control characters."
+            }
+            if result.standardError.contains("is busy") {
+                return "Another saved key change is in progress. Try again shortly."
+            }
+            if result.timedOut || result.standardError.contains("runtime application unconfirmed") {
+                return "Could not confirm the active credential. Run baseten-switch auth reload in Terminal."
+            }
+            return "Could not confirm the API key change. Check the current authentication status and try again."
+        }
+        if gatewayUp, auth?.savedAPIKey != (key != nil) || (key != nil && auth?.signedIn != true) {
+            return "The saved key change was not confirmed by the gateway. Run baseten-switch auth reload in Terminal."
+        }
+        return nil
     }
 
     func reauthenticate() async {

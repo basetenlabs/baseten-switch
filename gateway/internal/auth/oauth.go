@@ -15,22 +15,23 @@ import (
 )
 
 const (
-	OAuthClientID   = "baseten-cli"
-	defaultHost     = "https://api.baseten.co"
-	deviceAuthPath  = "/v1/users/auth/device/authorize"
-	tokenPath       = "/v1/users/auth/device/token"
-	deviceGrantType = "urn:ietf:params:oauth:grant-type:device_code"
-	errAuthPending  = "authorization_pending"
-	errSlowDown     = "slow_down"
-	errExpiredToken = "expired_token"
-	errAccessDenied = "access_denied"
+	OAuthClientID    = "baseten-cli"
+	RemoteURLEnv     = "BASETEN_REMOTE_URL"
+	DefaultRemoteURL = "https://api.baseten.co"
+	deviceAuthPath   = "/v1/users/auth/device/authorize"
+	tokenPath        = "/v1/users/auth/device/token"
+	deviceGrantType  = "urn:ietf:params:oauth:grant-type:device_code"
+	errAuthPending   = "authorization_pending"
+	errSlowDown      = "slow_down"
+	errExpiredToken  = "expired_token"
+	errAccessDenied  = "access_denied"
 )
 
 func DefaultHost() string {
-	if v := os.Getenv("BASETEN_REMOTE_URL"); v != "" {
+	if v := os.Getenv(RemoteURLEnv); v != "" {
 		return strings.TrimRight(v, "/")
 	}
-	return defaultHost
+	return DefaultRemoteURL
 }
 
 func OAuthConfig(host string) *oauth2.Config {

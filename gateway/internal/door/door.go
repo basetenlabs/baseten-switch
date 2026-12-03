@@ -24,6 +24,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/basetenlabs/baseten-switch/gateway/internal/localhttp"
 	"github.com/basetenlabs/baseten-switch/gateway/internal/version"
 )
 
@@ -118,7 +119,9 @@ type Config struct {
 // Door is a single-port front door. Create with New, bind with Start,
 // run with Serve, stop with Shutdown.
 type Door struct {
-	cfg Config
+	cfg          Config
+	routerURL    string
+	routerClient *http.Client
 
 	// allowFallback is the exact-path set servable while tripped: the
 	// shape's allowlist, or the union over the rule shapes.
@@ -185,7 +188,8 @@ func New(cfg Config) (*Door, error) {
 	} else if cfg.Shape != ShapeAnthropic && cfg.Shape != ShapeOpenAI {
 		return nil, fmt.Errorf("door: unknown shape %q", cfg.Shape)
 	}
-	if _, _, err := net.SplitHostPort(cfg.RouterTarget); err != nil {
+	routerAddr, err := localhttp.DialAddress(cfg.RouterTarget)
+	if err != nil {
 		return nil, fmt.Errorf("door: bad router target %q: %v", cfg.RouterTarget, err)
 	}
 	if cfg.FallbackBase == "" {
@@ -217,6 +221,11 @@ func New(cfg Config) (*Door, error) {
 		DisableCompression:  true,
 		MaxIdleConnsPerHost: 8,
 	}
+	routerTransport := tr.Clone()
+	routerTransport.DialContext = (&net.Dialer{
+		Timeout:   3 * time.Second,
+		LocalAddr: &net.TCPAddr{IP: routerAddr.IP, Zone: routerAddr.Zone},
+	}).DialContext
 	probeTimeout := 2 * time.Second
 	if cfg.ProbeInterval < probeTimeout {
 		probeTimeout = cfg.ProbeInterval
@@ -232,9 +241,11 @@ func New(cfg Config) (*Door, error) {
 	}
 	return &Door{
 		cfg:           cfg,
+		routerURL:     localhttp.EndpointURL(routerAddr, ""),
+		routerClient:  &http.Client{Transport: routerTransport, CheckRedirect: noRedirect},
 		allowFallback: allow,
 		client:        &http.Client{Transport: tr, CheckRedirect: noRedirect},
-		probe:         &http.Client{Transport: tr.Clone(), Timeout: probeTimeout},
+		probe:         &http.Client{Transport: routerTransport, Timeout: probeTimeout, CheckRedirect: noRedirect},
 		inflight:      map[uint64]context.CancelFunc{},
 		stopProbe:     make(chan struct{}),
 		probeDone:     make(chan struct{}),
@@ -275,7 +286,10 @@ func (d *Door) Start() error {
 		return fmt.Errorf("door: listen %s: %w", d.cfg.ListenAddr, err)
 	}
 	d.listener = ln
-	d.server = &http.Server{Handler: d}
+	d.server = &http.Server{
+		DisableGeneralOptionsHandler: true,
+		Handler:                      localhttp.ForListener(d.cfg.ListenAddr, d),
+	}
 	go d.probeLoop()
 	return nil
 }
@@ -326,6 +340,8 @@ func (d *Door) Shutdown(ctx context.Context) error {
 	case <-d.probeDone:
 	case <-ctx.Done():
 	}
+	d.routerClient.CloseIdleConnections()
+	d.client.CloseIdleConnections()
 	return err
 }
 
@@ -426,7 +442,7 @@ func (d *Door) probeLoop() {
 }
 
 func (d *Door) probeOnce() {
-	req, err := http.NewRequest(http.MethodGet, "http://"+d.cfg.RouterTarget+"/healthz", nil)
+	req, err := http.NewRequest(http.MethodGet, d.routerURL+"/healthz", nil)
 	if err != nil {
 		return
 	}
@@ -488,7 +504,7 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	fwdCtx, fwdCancel := context.WithCancel(r.Context())
 	defer fwdCancel()
 	inflightID := d.registerInflight(fwdCancel)
-	resp, err := d.forward(fwdCtx, r, "http://"+d.cfg.RouterTarget, routerBody, contentLength)
+	resp, err := d.forward(fwdCtx, r, d.routerURL, routerBody, contentLength, true)
 	d.dropInflight(inflightID)
 	if err != nil {
 		if r.Context().Err() != nil {
@@ -536,7 +552,7 @@ func (d *Door) serveFallback(w http.ResponseWriter, r *http.Request, body io.Rea
 			fmt.Sprintf("baseten-switch door: router unavailable and path %q has no native fallback for shape %s", r.URL.Path, d.cfg.Shape))
 		return
 	}
-	resp, err := d.forward(r.Context(), r, base, body, contentLength)
+	resp, err := d.forward(r.Context(), r, base, body, contentLength, false)
 	if err != nil {
 		d.writeError(w, "fallback", http.StatusBadGateway, "baseten-switch door: fallback upstream request failed: "+err.Error())
 		return
@@ -590,7 +606,7 @@ func (d *Door) fallbackFor(r *http.Request) (string, bool) {
 // forward re-issues the harness request against base, copying method,
 // path, query and headers verbatim minus hop-by-hop. Auth headers pass
 // through untouched; the door never injects credentials.
-func (d *Door) forward(ctx context.Context, r *http.Request, base string, body io.Reader, contentLength int64) (*http.Response, error) {
+func (d *Door) forward(ctx context.Context, r *http.Request, base string, body io.Reader, contentLength int64, toRouter bool) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, r.Method, base+r.URL.RequestURI(), body)
 	if err != nil {
 		return nil, err
@@ -603,8 +619,16 @@ func (d *Door) forward(ctx context.Context, r *http.Request, base string, body i
 			req.Header.Add(k, v)
 		}
 	}
+	// The router receives a new request on its own origin after the door
+	// has checked the browser's origin on the incoming request.
+	if toRouter && req.Header.Get("Origin") != "" {
+		req.Header.Set("Origin", req.URL.Scheme+"://"+req.URL.Host)
+	}
 	if contentLength >= 0 {
 		req.ContentLength = contentLength
+	}
+	if toRouter {
+		return d.routerClient.Do(req)
 	}
 	return d.client.Do(req)
 }

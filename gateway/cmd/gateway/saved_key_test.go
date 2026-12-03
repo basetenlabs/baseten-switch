@@ -112,6 +112,7 @@ func TestSavedAPIKeyPrecedenceAndTransitions(t *testing.T) {
 	cfg := testConfig(t, server.URL, server.URL)
 	cfg.ConfigPath = filepath.Join(t.TempDir(), "gateway.yaml")
 	cfg.OAuthProfile = "p"
+	cfg.OAuthHost = server.URL
 	writeOAuthProfileExpiry(t, server.URL, "original-oauth", time.Now().Add(time.Hour))
 	g, admin, _ := newGateway(t, cfg, resolvedAnthropicBaseten(t))
 	defer admin.Close()

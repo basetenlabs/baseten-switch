@@ -85,85 +85,93 @@ func writeCredentialFile(t *testing.T, remoteURL string) {
 	})
 }
 
-// TestHTTPClientRefreshHostSelection verifies token refresh prefers the
-// profile's stored remote_url over the caller-provided host (which itself
-// is BASETEN_REMOTE_URL, then the default), and falls back to the caller
-// host when the profile has no remote_url.
-func TestHTTPClientRefreshHostSelection(t *testing.T) {
-	cases := []struct {
-		name           string
-		remoteInFile   bool // profile carries remote_url pointing at profileSrv
-		wantProfileHit bool
+func TestConfirmedAccountBase(t *testing.T) {
+	const custom = "https://accounts.example.com/team"
+	for _, tc := range []struct {
+		name, configured, profile, want string
 	}{
-		{name: "profile remote_url wins", remoteInFile: true, wantProfileHit: true},
-		{name: "no remote_url falls back to caller host", remoteInFile: false, wantProfileHit: false},
-	}
-	for _, tc := range cases {
+		{"default", "", "", DefaultRemoteURL},
+		{"production app", DefaultRemoteURL, "https://APP.baseten.co:443/", DefaultRemoteURL},
+		{"missing metadata", custom, "", custom},
+		{"matching custom base", custom, "https://ACCOUNTS.example.com:443/team/", custom},
+		{"unconfirmed account", DefaultRemoteURL, custom, ""},
+		{"profile and launch disagree", custom, DefaultRemoteURL, ""},
+		{"different path", custom, "https://accounts.example.com/elsewhere", ""},
+		{"different port", custom, "https://accounts.example.com:444/team", ""},
+		{"different scheme", custom, "http://accounts.example.com/team", ""},
+		{"invalid account", "relative", "", ""},
+		{"invalid profile", custom, "/", ""},
+		{"userinfo", custom, "https://user@accounts.example.com/team", ""},
+		{"query", custom, custom + "?", ""},
+		{"fragment", custom, custom + "#", ""},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			profileSrv := newRefreshRecorder(t)
-			callerSrv := newRefreshRecorder(t)
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				_ = json.NewEncoder(w).Encode(map[string]string{"auth": r.Header.Get("Authorization")})
-			}))
-			t.Cleanup(upstream.Close)
-
-			remote := ""
-			if tc.remoteInFile {
-				remote = profileSrv.srv.URL
-			}
-			writeCredentialFile(t, remote)
-
-			client, err := HTTPClient(context.Background(), "p", callerSrv.srv.URL)
-			if err != nil {
-				t.Fatalf("HTTPClient: %v", err)
-			}
-			resp, err := client.Get(upstream.URL)
-			if err != nil {
-				t.Fatalf("request via oauth client: %v", err)
-			}
-			var body struct {
-				Auth string `json:"auth"`
-			}
-			if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-				t.Fatalf("decode: %v", err)
-			}
-			resp.Body.Close()
-			if body.Auth != "Bearer new-at" {
-				t.Fatalf("upstream saw auth %q, want refreshed Bearer new-at", body.Auth)
-			}
-
-			profileHits := profileSrv.hits.Load()
-			callerHits := callerSrv.hits.Load()
-			if tc.wantProfileHit {
-				if profileHits != 1 || callerHits != 0 {
-					t.Fatalf("refresh hits: profile=%d caller=%d, want 1/0", profileHits, callerHits)
-				}
-			} else {
-				if profileHits != 0 || callerHits != 1 {
-					t.Fatalf("refresh hits: profile=%d caller=%d, want 0/1", profileHits, callerHits)
-				}
+			got, err := confirmedAccountBase(tc.configured, tc.profile)
+			if got != tc.want || (err != nil) != (tc.want == "") {
+				t.Fatalf("base = %q, error = %v, want %q", got, err, tc.want)
 			}
 		})
 	}
 }
 
-func TestAPIHostFromRemote(t *testing.T) {
-	cases := []struct {
-		remote string
-		want   string
+func TestOAuthClientKeepsCredentialsOnRedirectOrigin(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		refresh bool
 	}{
-		{"https://app.baseten.co", "https://api.baseten.co"},
-		// Custom app hosts, API hosts, and test servers pass through.
-		{"https://app.custom.example.com", "https://app.custom.example.com"},
-		{"https://api.baseten.co", "https://api.baseten.co"},
-		{"http://127.0.0.1:5555", "http://127.0.0.1:5555"},
-		{"not a url", "not a url"},
-	}
-	for _, tc := range cases {
-		if got := apiHostFromRemote(tc.remote); got != tc.want {
-			t.Errorf("apiHostFromRemote(%q) = %q, want %q", tc.remote, got, tc.want)
-		}
+		{"refresh grant", true},
+		{"bearer", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sourceHits, targetHits atomic.Int64
+			target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				targetHits.Add(1)
+			}))
+			t.Cleanup(target.Close)
+			source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				sourceHits.Add(1)
+				if tc.refresh {
+					if r.Method != http.MethodPost || r.URL.Path != tokenPath || r.PostFormValue("refresh_token") != "rt-1" {
+						t.Error("expected refresh grant at the configured account")
+					}
+				} else if r.Header.Get("Authorization") != "Bearer valid-at" {
+					t.Error("expected the access token at the requested origin")
+				}
+				http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
+			}))
+			t.Cleanup(source.Close)
+
+			if tc.refresh {
+				writeCredentialFile(t, source.URL)
+			} else {
+				path := setAuthFile(t, t.TempDir())
+				writeAuthFile(t, path, credentialStoreFile{Current: "p", Profiles: map[string]credentialProfile{
+					"p": {RemoteURL: source.URL, AuthType: "oauth", InsecureOAuthCredential: &storedOAuthCredential{
+						AccessToken: "valid-at", RefreshToken: "rt-1", Expiry: time.Now().Add(time.Hour),
+					}},
+				}})
+			}
+			client, tick, _, err := HTTPClientWithNotify(context.Background(), "p", source.URL, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.refresh {
+				if err := tick(); err == nil {
+					t.Error("redirected refresh unexpectedly succeeded")
+				}
+			} else {
+				resp, err := client.Get(source.URL)
+				if resp != nil {
+					resp.Body.Close()
+				}
+				if err == nil && resp.StatusCode != http.StatusTemporaryRedirect {
+					t.Errorf("unexpected status after redirect: %d", resp.StatusCode)
+				}
+			}
+			if sourceHits.Load() == 0 || targetHits.Load() != 0 {
+				t.Fatalf("source requests = %d, target requests = %d", sourceHits.Load(), targetHits.Load())
+			}
+		})
 	}
 }
 
@@ -206,7 +214,7 @@ func TestHTTPClientForceRefresh(t *testing.T) {
 			if force {
 				build = HTTPClientForceRefresh
 			}
-			client, err := build(context.Background(), "p", "http://127.0.0.1:1")
+			client, err := build(context.Background(), "p", tokenSrv.srv.URL)
 			if err != nil {
 				t.Fatalf("build client: %v", err)
 			}

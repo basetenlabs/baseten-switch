@@ -164,7 +164,7 @@ log "building ad-hoc signed beta menubar app"
 BASETEN_SWITCH_MARKETING_VERSION="$marketing_version" \
 BASETEN_SWITCH_BUILD_NUMBER="$build_number" \
 BASETEN_SWITCH_RELEASE_SIGNING_MODE="$release_signing_mode" \
-  "$REPO_DIR/scripts/build-menubar.sh" --variant stable --release
+  "$REPO_DIR/scripts/build-menubar.sh" --variant stable --release --cli "$stage/bin/baseten-switch"
 app="$REPO_DIR/mac/BasetenSwitch/dist/Baseten Switch.app"
 app_plist="$app/Contents/Info.plist"
 [[ -d "$app" ]] || fail "menubar build did not produce $app"
@@ -174,6 +174,9 @@ app_plist="$app/Contents/Info.plist"
   || fail "app build number does not match $build_number"
 verify_adhoc_signature "$app" 1
 verify_adhoc_signature "$app/Contents/MacOS/BasetenSwitch"
+cmp "$stage/bin/baseten-switch" "$app/Contents/Helpers/baseten-switch" \
+  || fail "bundled credential command differs from the release CLI"
+verify_adhoc_signature "$app/Contents/Helpers/baseten-switch"
 
 for binary in "$stage/bin/baseten-switch" "$app/Contents/MacOS/BasetenSwitch"; do
   archs="$(lipo -archs "$binary")"

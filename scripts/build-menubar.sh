@@ -33,7 +33,7 @@ fail() {
 
 usage() {
     cat <<'EOF'
-Usage: scripts/build-menubar.sh [--variant stable|preview] [--release]
+Usage: scripts/build-menubar.sh [--variant stable|preview] [--release] [--cli /path/to/universal-cli]
 
 Build the universal macOS menubar app. Stable is the default.
 
@@ -46,12 +46,18 @@ EOF
 
 VARIANT="stable"
 RELEASE_BUILD=0
+CLI=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --variant)
             [[ $# -ge 2 && -n "$2" && "$2" != -* ]] \
                 || fail "--variant requires stable or preview"
             VARIANT="$2"
+            shift 2
+            ;;
+        --cli)
+            [[ $# -ge 2 && "$2" == /* && -x "$2" ]] || fail "--cli requires an absolute executable path"
+            CLI="$2"
             shift 2
             ;;
         --release)
@@ -106,9 +112,34 @@ else
     [[ "$BUILD_NUMBER" =~ ^[0-9]+(\.[0-9]+)*$ ]] \
         || fail "BASETEN_SWITCH_BUILD_NUMBER must contain period-separated integers"
 fi
+SWIFT_BUILD_FLAGS=()
 if [[ -n "${BASETEN_SWITCH_SWIFT_BUILD_FLAGS:-}" ]]; then
-    SWIFT_BUILD_FLAGS=()
     read -r -a SWIFT_BUILD_FLAGS <<< "$BASETEN_SWITCH_SWIFT_BUILD_FLAGS"
+fi
+
+if [[ "$VARIANT" == stable ]]; then
+    cli_scratch="$(mktemp -d)"
+    trap 'rm -rf "$cli_scratch"' EXIT
+    if [[ -n "$CLI" ]]; then
+        install -m 0755 "$CLI" "$cli_scratch/baseten-switch"
+    else
+        cli_version="$(git describe --tags --always --dirty 2>/dev/null || echo dev)"
+        if [[ "$RELEASE_BUILD" == 1 ]]; then cli_version="v$MARKETING_VERSION"; fi
+        for arch in arm64 amd64; do
+            (cd ../../gateway && CGO_ENABLED=0 GOOS=darwin GOARCH="$arch" go build -trimpath \
+                -ldflags "-s -w -X github.com/basetenlabs/baseten-switch/gateway/internal/version.Version=$cli_version" \
+                -o "$cli_scratch/$arch" ./cmd/baseten-switch)
+        done
+        lipo -create "$cli_scratch/arm64" "$cli_scratch/amd64" -output "$cli_scratch/baseten-switch"
+        chmod 755 "$cli_scratch/baseten-switch"
+        codesign --force --sign - "$cli_scratch/baseten-switch"
+    fi
+    CLI="$cli_scratch/baseten-switch"
+    codesign --verify --strict "$CLI"
+    lipo "$CLI" -verify_arch arm64 x86_64
+    digest="$(shasum -a 256 "$CLI")"
+    printf '%s %s\n' "${digest%% *}" "$(stat -f '%z' "$CLI")" > "$cli_scratch/identity"
+    SWIFT_BUILD_FLAGS+=(-Xlinker -sectcreate -Xlinker __TEXT -Xlinker __switch_cli -Xlinker "$cli_scratch/identity")
 fi
 
 # Stable and Preview share the packaged Baseten-green app artwork. AppIcon.svg
@@ -116,7 +147,7 @@ fi
 APP_ICON_SOURCE="Assets/AppIcon.icns"
 
 echo "==> swift build -c release (${BUILD_CHANNEL}, universal: arm64 + x86_64)"
-if [[ -n "${BASETEN_SWITCH_SWIFT_BUILD_FLAGS:-}" ]]; then
+if [[ "$VARIANT" == stable || -n "${BASETEN_SWITCH_SWIFT_BUILD_FLAGS:-}" ]]; then
     swift build -c release --arch arm64 --arch x86_64 "${SWIFT_BUILD_FLAGS[@]}"
 else
     swift build -c release --arch arm64 --arch x86_64
@@ -124,7 +155,7 @@ fi
 # With multiple --arch flags SwiftPM lipos the product into the
 # .build/apple/Products/Release layout; --show-bin-path with the same
 # arches resolves that path instead of hardcoding it.
-if [[ -n "${BASETEN_SWITCH_SWIFT_BUILD_FLAGS:-}" ]]; then
+if [[ "$VARIANT" == stable || -n "${BASETEN_SWITCH_SWIFT_BUILD_FLAGS:-}" ]]; then
     BIN_DIR="$(swift build -c release --arch arm64 --arch x86_64 \
         "${SWIFT_BUILD_FLAGS[@]}" --show-bin-path)"
 else
@@ -139,6 +170,19 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/${EXECUTABLE_NAME}"
 chmod 755 "$APP/Contents/MacOS/${EXECUTABLE_NAME}"
+if [[ "$VARIANT" == stable ]]; then
+    mkdir -p "$APP/Contents/Helpers"
+    install -m 0755 "$CLI" "$APP/Contents/Helpers/baseten-switch"
+    cmp -s "$CLI" "$APP/Contents/Helpers/baseten-switch" || fail "bundled credential command differs"
+    for arch in arm64 x86_64; do
+        slice="$cli_scratch/app-$arch"
+        lipo "$APP/Contents/MacOS/${EXECUTABLE_NAME}" -thin "$arch" -output "$slice"
+        offset="$(otool -l "$slice" | awk '/^ *sectname __switch_cli$/ {section=1} section && /^ *offset / {print $2; section=0}')"
+        [[ "$offset" =~ ^[0-9]+$ ]] || fail "$arch app is missing its credential command identity"
+        dd if="$slice" bs=1 skip="$offset" count="$(stat -f '%z' "$cli_scratch/identity")" 2>/dev/null \
+            | cmp -s - "$cli_scratch/identity" || fail "$arch app credential command identity differs"
+    done
+fi
 cp "$APP_ICON_SOURCE" "$APP/Contents/Resources/AppIcon.icns"
 cp "Assets/baseten-logo-white.svg" "$APP/Contents/Resources/baseten-logo-white.svg"
 cp "Assets/openai-blossom.svg" "$APP/Contents/Resources/openai-blossom.svg"

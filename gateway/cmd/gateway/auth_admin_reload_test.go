@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/basetenlabs/baseten-switch/gateway/internal/auth"
 	"github.com/basetenlabs/baseten-switch/gateway/internal/pricing"
 )
 
@@ -436,11 +437,17 @@ func TestAdminAuthStatusDiscardsIdentityAfterSavedKeyTransition(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("old identity request did not start")
 	}
-	if response := savedKeyRequest(g, http.MethodPut, `{"api_key":"synthetic-saved-key"}`, "1"); response.Code != http.StatusOK {
+	if err := auth.SaveSavedAPIKey(cfg.ConfigPath, "synthetic-saved-key"); err != nil {
+		t.Fatal(err)
+	}
+	if response := authReloadRequest(t, g, http.MethodPost, nil); response.Code != http.StatusOK {
 		t.Fatalf("save status = %d", response.Code)
 	}
 	writeOAuthProfileWithAccessToken(t, upstream.URL, "synthetic-access-b", "synthetic-refresh-b")
-	if response := savedKeyRequest(g, http.MethodDelete, "", "1"); response.Code != http.StatusOK {
+	if err := auth.RemoveSavedAPIKey(cfg.ConfigPath); err != nil {
+		t.Fatal(err)
+	}
+	if response := authReloadRequest(t, g, http.MethodPost, nil); response.Code != http.StatusOK {
 		t.Fatalf("remove status = %d", response.Code)
 	}
 	close(release)
@@ -462,6 +469,7 @@ func TestAdminAuthStatusDiscardsIdentityAfterSavedKeyTransition(t *testing.T) {
 func TestAdminAuthReloadClearsTransientHealthAcrossLogoutAndLogin(t *testing.T) {
 	cfg := testConfig(t, "http://baseten.invalid", "http://anthropic.invalid")
 	cfg.OAuthProfile = "p"
+	cfg.OAuthHost = cfg.BasetenURL
 	cfg.APIKeyFallback = false
 	cfg.BasetenKey = ""
 	g := newAuthReloadTestGateway(t, cfg)
@@ -529,6 +537,7 @@ func TestAdminAuthReloadPreservesHealthyCredentialOnStoreFailure(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := testConfig(t, "http://baseten.invalid", "http://anthropic.invalid")
 			cfg.OAuthProfile = "p"
+			cfg.OAuthHost = cfg.BasetenURL
 			cfg.APIKeyFallback = false
 			cfg.BasetenKey = ""
 			g := newAuthReloadTestGateway(t, cfg)

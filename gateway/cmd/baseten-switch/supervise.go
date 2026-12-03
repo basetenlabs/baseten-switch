@@ -8,13 +8,18 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/basetenlabs/baseten-switch/gateway/cmd/gateway"
+	"github.com/basetenlabs/baseten-switch/gateway/internal/config"
 	"github.com/basetenlabs/baseten-switch/gateway/internal/launchd"
 	"github.com/basetenlabs/baseten-switch/gateway/internal/version"
 )
@@ -137,8 +142,8 @@ func installPlan(printOut string) (ours []string, err error) {
 }
 
 // routerJob and doorJob are the two embedded LaunchAgent definitions
-// (the lifecycle contract): RunAtLoad + KeepAlive, BASETEN_SWITCH_CONFIG_PATH and
-// PATH pinned, stdout/stderr appended to the standard component logs.
+// (the lifecycle contract): RunAtLoad + KeepAlive, a pinned configuration
+// path, and stdout/stderr appended to the standard component logs.
 func routerJob(lc *lifecycleConfig, bin string) launchd.Job {
 	return launchd.Job{
 		Label:            launchd.RouterLabel,
@@ -168,7 +173,118 @@ func jobEnv(lc *lifecycleConfig) map[string]string {
 	}
 }
 
-// installAgents writes the plists (0644) into the LaunchAgents dir
+type installedRouterSettings struct {
+	configPath string
+	settings   map[string]string
+}
+
+// Read a private service definition. Its custom settings still need the
+// independent approval held by the login.
+func installedRouterEnvironment() (*installedRouterSettings, error) {
+	dir, err := os.Lstat(launchAgentsDir())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil || !dir.IsDir() || !servicePathOwned(dir) {
+		return nil, errors.New("the LaunchAgents directory must be owned by the current user and writable only by its owner")
+	}
+	file, err := os.OpenFile(plistPathFor(launchd.RouterLabel), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, errors.New("cannot safely open the installed router service")
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || !servicePathOwned(info) {
+		return nil, errors.New("the installed router service must be a regular file owned and writable only by the current user")
+	}
+	const maxPlistBytes = 64 << 10
+	data, err := io.ReadAll(io.LimitReader(file, maxPlistBytes+1))
+	if err != nil || len(data) > maxPlistBytes {
+		return nil, errors.New("could not read the installed router service")
+	}
+	previous, err := launchd.JobEnvironment(data, launchd.RouterLabel)
+	if err != nil {
+		return nil, err
+	}
+	oldConfig := previous["BASETEN_SWITCH_CONFIG_PATH"]
+	delete(previous, "PATH")
+	delete(previous, "BASETEN_SWITCH_CONFIG_PATH")
+	if len(previous) == 0 {
+		return nil, nil
+	}
+	if info.Mode().Perm()&0o077 != 0 || !filepath.IsAbs(oldConfig) {
+		return nil, errors.New("cannot reuse router settings outside an owner-only service definition with an absolute configuration path")
+	}
+	settings := routerServiceEnvironment(func(name string) string { return previous[name] })
+	if len(settings) == 0 {
+		return nil, nil
+	}
+	return &installedRouterSettings{configPath: oldConfig, settings: settings}, nil
+}
+
+func servicePathOwned(info os.FileInfo) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && stat.Uid == uint32(os.Geteuid()) && info.Mode().Perm()&0o022 == 0 && (info.IsDir() || stat.Nlink == 1)
+}
+
+func prepareRouterServiceSettings(lc *lifecycleConfig) (map[string]string, error) {
+	configPath, err := filepath.Abs(lc.path)
+	if err != nil {
+		return nil, err
+	}
+	previous, approval, err := priorRouterSettings(configPath)
+	if err != nil {
+		return nil, err
+	}
+	launchValue := func(name string) string {
+		if value, explicit := os.LookupEnv(name); explicit {
+			return value
+		}
+		return previous[name]
+	}
+	envPath := launchValue(serviceEnvFile)
+	if envPath == "" {
+		envPath = config.EnvFilePath()
+	}
+	settings, err := gateway.ServiceDestinationEnvironment(envPath, launchValue)
+	if err != nil {
+		return nil, err
+	}
+	paths := []string{serviceEnvFile}
+	if len(settings) > 0 {
+		// Keep an explicitly chosen destination paired with its selected
+		// credential source when launchd starts a fresh router process.
+		paths = append(paths, serviceAuthFile, serviceConfigDir)
+		if profile := launchValue(serviceOAuthProfile); profile != "" {
+			settings[serviceOAuthProfile] = profile
+		}
+		if launchValue(serviceNoKeyring) != "" {
+			settings[serviceNoKeyring] = "1"
+		}
+	}
+	for _, name := range paths {
+		if path := launchValue(name); path != "" {
+			absolute, err := filepath.Abs(path)
+			if err != nil {
+				return nil, fmt.Errorf("cannot resolve %s", name)
+			}
+			settings[name] = absolute
+		}
+	}
+	digest := routerSettingsDigest(settings)
+	// A reset also revokes a selection whose old plist was removed.
+	if digest != approval || (digest == "" && explicitRouterSetting(routerServiceSettingNames())) {
+		if err := writeRouterApproval(configPath, digest); err != nil {
+			return nil, err
+		}
+	}
+	return settings, nil
+}
+
+// installAgents writes the plists into the LaunchAgents dir
 // and bootstraps each into the gui domain. Each label is booted out
 // first (a not-loaded label is a tolerated noop) so a re-install
 // adopts new plist content instead of failing on the loaded job: this
@@ -176,17 +292,23 @@ func jobEnv(lc *lifecycleConfig) map[string]string {
 // upgrade path. The door agent is written only when the config has a
 // door: section (a KeepAlive door job with no door config would
 // crash-loop).
-func installAgents(lc *lifecycleConfig, bin string) error {
+func installAgents(lc *lifecycleConfig, bin string, routerSettings map[string]string) error {
 	if err := os.MkdirAll(launchAgentsDir(), 0o755); err != nil {
 		return fmt.Errorf("create %s: %v", launchAgentsDir(), err)
 	}
-	jobs := []launchd.Job{routerJob(lc, bin)}
+	router := routerJob(lc, bin)
+	maps.Copy(router.Env, routerSettings)
+	jobs := []launchd.Job{router}
 	if len(lc.doorSpecs) > 0 {
 		jobs = append(jobs, doorJob(lc, bin))
 	}
 	for _, j := range jobs {
 		pp := plistPathFor(j.Label)
-		if err := os.WriteFile(pp, []byte(launchd.RenderPlist(j)), 0o644); err != nil {
+		mode := os.FileMode(0o644)
+		if j.Label == launchd.RouterLabel {
+			mode = 0o600
+		}
+		if err := atomicWriteFile(pp, []byte(launchd.RenderPlist(j)), mode); err != nil {
 			return fmt.Errorf("write %s: %v", pp, err)
 		}
 		fmt.Fprintf(os.Stderr, "wrote %s\n", pp)
@@ -221,11 +343,9 @@ func cmdUpInstall(lc *lifecycleConfig) int {
 		fmt.Fprintln(os.Stderr, "up --install: launchd interaction is disabled (BASETEN_SWITCH_LAUNCHD=off)")
 		return 1
 	}
-	// The agents pin only BASETEN_SWITCH_CONFIG_PATH and PATH; a session that
-	// depends on a non-default admin address would supervise a
-	// different topology than it runs. Fail loud instead.
+	// The router job uses the default admin address.
 	if env := os.Getenv("BASETEN_SWITCH_ADMIN_ADDR"); env != "" && env != gateway.DefaultAdminAddr {
-		fmt.Fprintf(os.Stderr, "up --install: BASETEN_SWITCH_ADMIN_ADDR=%s is set but launchd jobs run with only BASETEN_SWITCH_CONFIG_PATH and PATH pinned; unset it (default %s) before installing\n", env, gateway.DefaultAdminAddr)
+		fmt.Fprintf(os.Stderr, "up --install: unset BASETEN_SWITCH_ADMIN_ADDR before installing (the service uses %s)\n", gateway.DefaultAdminAddr)
 		return 1
 	}
 	out, err := launchdRunner.Run("print", launchd.GuiTarget())
@@ -234,6 +354,11 @@ func cmdUpInstall(lc *lifecycleConfig) int {
 		return 1
 	}
 	ours, err := installPlan(out)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "up --install: %v\n", err)
+		return 1
+	}
+	routerSettings, err := prepareRouterServiceSettings(lc)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "up --install: %v\n", err)
 		return 1
@@ -277,7 +402,7 @@ func cmdUpInstall(lc *lifecycleConfig) int {
 		return 1
 	}
 
-	if err := installAgents(lc, bin); err != nil {
+	if err := installAgents(lc, bin, routerSettings); err != nil {
 		fmt.Fprintf(os.Stderr, "up --install: %v\n", err)
 		return 1
 	}
@@ -326,6 +451,13 @@ func cmdUpUninstall() int {
 			anything = true
 		}
 		pp := plistPathFor(label)
+		if label == launchd.RouterLabel {
+			if err := revokeInstalledRouterApproval(); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				rc = 1
+				continue
+			}
+		}
 		switch err := os.Remove(pp); {
 		case err == nil:
 			fmt.Fprintf(os.Stderr, "%s: removed %s\n", label, pp)

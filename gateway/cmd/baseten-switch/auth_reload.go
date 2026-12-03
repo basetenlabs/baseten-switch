@@ -8,6 +8,9 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
+	"strings"
+	"syscall"
 	"time"
 
 	"github.com/basetenlabs/baseten-switch/gateway/cmd/gateway"
@@ -17,48 +20,99 @@ import (
 var authReloadHTTPTimeout = 5 * time.Second
 var reloadRouterAuth = confirmRouterAuthReload
 
-func confirmRouterAuthReload(path string) (bool, error) {
+type authRouter struct {
+	client *http.Client
+	addr   string
+	path   string
+	pid    int
+	status routingAdminStatus
+}
+
+func (r *authRouter) snapshot() (routingAdminStatus, error) {
+	var status routingAdminStatus
+	resp, err := r.client.Get("http://" + r.addr + "/v1/admin/status")
+	if err != nil {
+		return status, fmt.Errorf("could not read router identity")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return status, fmt.Errorf("router status returned HTTP %d", resp.StatusCode)
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&status); err != nil {
+		return status, fmt.Errorf("invalid router identity response")
+	}
+	if err := validateManagedRouterIdentity(status, r.pid); err != nil {
+		return status, fmt.Errorf("admin listener does not match the managed router")
+	}
+	if status.RouterBootID == "" || status.ConfigPath == "" || canonicalPath(status.ConfigPath) != canonicalPath(r.path) {
+		return status, fmt.Errorf("admin listener does not match the selected config or lacks runtime identity")
+	}
+	return status, nil
+}
+
+// A missing or stale pidfile alone cannot establish that no router can read the
+// selected credential store. Only a refused connection establishes offline use.
+func inspectAuthRouter(path string, forSavedKey bool) (*authRouter, error) {
 	state, pid := classifyPidfile(gatewayPidfilePath())
-	if state != pidfileAlive {
-		return false, nil
+	if state != pidfileAlive && !forSavedKey {
+		return nil, nil
 	}
 	addr := envDefault("BASETEN_SWITCH_ADMIN_ADDR", gateway.DefaultAdminAddr)
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil || (host != "localhost" && (net.ParseIP(host) == nil || !net.ParseIP(host).IsLoopback())) {
-		return true, fmt.Errorf("auth reload requires a loopback admin listener")
+	host, port, err := net.SplitHostPort(addr)
+	n, portErr := strconv.ParseUint(port, 10, 16)
+	if err != nil || portErr != nil || n == 0 || (!strings.EqualFold(host, "localhost") && !net.ParseIP(host).IsLoopback()) {
+		return nil, fmt.Errorf("auth reload requires a loopback admin listener")
 	}
-	client := &http.Client{Timeout: authReloadHTTPTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	snapshot := func() (routingAdminStatus, error) {
-		var status routingAdminStatus
-		resp, err := client.Get("http://" + addr + "/v1/admin/status")
-		if err != nil {
-			return status, fmt.Errorf("could not read router identity")
+	if state != pidfileAlive {
+		conn, err := net.DialTimeout("tcp", addr, authReloadHTTPTimeout)
+		if err == nil {
+			conn.Close()
+			return nil, fmt.Errorf("the admin port is in use without matching router process metadata; stop or restart Switch before changing the saved API key")
 		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			return status, fmt.Errorf("router status returned HTTP %d", resp.StatusCode)
+		if errors.Is(err, syscall.ECONNREFUSED) {
+			return nil, nil
 		}
-		if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&status); err != nil {
-			return status, fmt.Errorf("invalid router identity response")
-		}
-		if err := validateManagedRouterIdentity(status, pid); err != nil {
-			return status, fmt.Errorf("admin listener does not match the managed router")
-		}
-		if status.RouterBootID == "" || status.ConfigPath == "" || canonicalPath(status.ConfigPath) != canonicalPath(path) {
-			return status, fmt.Errorf("admin listener does not match the selected config or lacks runtime identity")
-		}
-		return status, nil
+		return nil, fmt.Errorf("could not verify that the router is offline; check Switch status before changing the saved API key")
 	}
-	before, err := snapshot()
+	r := &authRouter{
+		addr: addr,
+		path: path,
+		pid:  pid,
+		client: &http.Client{Timeout: authReloadHTTPTimeout, CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}},
+	}
+	r.status, err = r.snapshot()
+	if err != nil {
+		return nil, err
+	}
+	if forSavedKey && !containsString(r.status.Capabilities, gateway.LocalSavedAPIKeyCapability) {
+		return nil, fmt.Errorf("upgrade and restart the router before changing the saved API key")
+	}
+	return r, nil
+}
+
+func confirmRouterAuthReload(path string) (bool, error) {
+	return reloadCredentialStore(path, false, nil)
+}
+
+func reloadCredentialStore(path string, forSavedKey bool, previous *authRouter) (bool, error) {
+	router, err := inspectAuthRouter(path, forSavedKey)
 	if err != nil {
 		return true, err
 	}
-	req, err := http.NewRequest(http.MethodPost, "http://"+addr+"/v1/admin/auth/reload", nil)
+	if previous != nil && (router == nil || router.status.RouterBootID != previous.status.RouterBootID) {
+		return true, fmt.Errorf("router stopped or restarted during the saved API key change")
+	}
+	if router == nil {
+		return false, nil
+	}
+	req, err := http.NewRequest(http.MethodPost, "http://"+router.addr+"/v1/admin/auth/reload", nil)
 	if err != nil {
 		return true, fmt.Errorf("could not create auth reload request")
 	}
 	req.Header.Set("X-Baseten-Switch-Admin", "1")
-	resp, err := client.Do(req)
+	resp, err := router.client.Do(req)
 	if err != nil {
 		return true, fmt.Errorf("router auth reload was not confirmed")
 	}
@@ -100,11 +154,11 @@ func confirmRouterAuthReload(path string) (bool, error) {
 	if receipt.Source != "environment_fallback" && *receipt.SignedIn != (receipt.Source != "none") {
 		return true, fmt.Errorf("inconsistent auth reload receipt")
 	}
-	after, err := snapshot()
+	after, err := router.snapshot()
 	if err != nil {
 		return true, err
 	}
-	if before.RouterBootID != after.RouterBootID {
+	if router.status.RouterBootID != after.RouterBootID {
 		return true, fmt.Errorf("router restarted during auth reload")
 	}
 	key, keyErr := auth.LoadSavedAPIKey(path)

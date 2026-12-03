@@ -16,7 +16,6 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -28,6 +27,7 @@ import (
 	"github.com/basetenlabs/baseten-switch/gateway/internal/analytics"
 	"github.com/basetenlabs/baseten-switch/gateway/internal/auth"
 	"github.com/basetenlabs/baseten-switch/gateway/internal/config"
+	"github.com/basetenlabs/baseten-switch/gateway/internal/localhttp"
 	"github.com/basetenlabs/baseten-switch/gateway/internal/modelmeta"
 	"github.com/basetenlabs/baseten-switch/gateway/internal/pidfile"
 	"github.com/basetenlabs/baseten-switch/gateway/internal/pricing"
@@ -78,6 +78,7 @@ type Config struct {
 	APIKeyFallback         bool
 	AdminAddr              string
 	ConfigPath             string
+	savedEnv               config.EnvFile
 }
 
 func env(name, def string) string {
@@ -87,68 +88,90 @@ func env(name, def string) string {
 	return def
 }
 
-func homeJoin(parts ...string) string {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		all := append([]string{os.TempDir()}, parts...)
-		return filepath.Join(all...)
-	}
-	all := append([]string{home}, parts...)
-	return filepath.Join(all...)
+const (
+	basetenBaseEnv   = "BASETEN_BASE_URL"
+	anthropicBaseEnv = "ANTHROPIC_API_BASE_URL"
+	openAIBaseEnv    = "OPENAI_BASE_URL"
+)
+
+var providerDestinations = [...]struct{ name, defaultURL string }{
+	{basetenBaseEnv, DefaultBasetenURL},
+	{anthropicBaseEnv, DefaultAnthropicURL},
+	{openAIBaseEnv, DefaultOpenAIURL},
+	{auth.RemoteURLEnv, auth.DefaultRemoteURL},
 }
 
-func LoadConfig() Config {
-	loadDotEnv()
-	pf := pidfile.Path()
-	oauthProfile := os.Getenv("BASETEN_SWITCH_OAUTH_PROFILE")
-	oauthHost := auth.DefaultHost()
-	apiKeyFallback := false
-	switch strings.ToLower(os.Getenv("BASETEN_SWITCH_API_KEY_FALLBACK")) {
-	case "1", "true", "yes":
-		apiKeyFallback = true
+// ServiceDestinationEnvironment validates the proposed service environment
+// against the same saved settings that the installed router will use.
+func ServiceDestinationEnvironment(path string, launchValue func(string) string) (map[string]string, error) {
+	if _, err := readSavedEnvironment(path, launchValue); err != nil {
+		return nil, err
 	}
+	settings := make(map[string]string)
+	for _, dest := range providerDestinations {
+		value := launchValue(dest.name)
+		if value == "" {
+			continue
+		}
+		settings[dest.name] = value
+	}
+	if err := ValidateServiceDestinations(settings); err != nil {
+		return nil, err
+	}
+	return settings, nil
+}
+
+func LoadConfig() (Config, error) {
 	telemetryEnabled := true
-	return Config{
+	cfg := Config{
 		TelemetryDir:           config.DefaultTelemetryDir(),
 		TelemetryEnabled:       &telemetryEnabled,
 		TelemetryRetentionDays: config.DefaultTelemetryRetentionDays,
-		PidFile:                pf,
-		BasetenURL:             env("BASETEN_BASE_URL", DefaultBasetenURL),
-		AnthropicURL:           env("ANTHROPIC_API_BASE_URL", DefaultAnthropicURL),
-		OpenAIURL:              env("OPENAI_BASE_URL", DefaultOpenAIURL),
-		BasetenKey:             os.Getenv("BASETEN_API_KEY"),
-		OAuthProfile:           oauthProfile,
-		OAuthHost:              oauthHost,
-		APIKeyFallback:         apiKeyFallback,
+		PidFile:                pidfile.Path(),
+		BasetenURL:             env(basetenBaseEnv, DefaultBasetenURL),
+		AnthropicURL:           env(anthropicBaseEnv, DefaultAnthropicURL),
+		OpenAIURL:              env(openAIBaseEnv, DefaultOpenAIURL),
+		OAuthProfile:           os.Getenv("BASETEN_SWITCH_OAUTH_PROFILE"),
+		OAuthHost:              auth.DefaultHost(),
 		AdminAddr:              env("BASETEN_SWITCH_ADMIN_ADDR", DefaultAdminAddr),
 		ConfigPath:             env("BASETEN_SWITCH_CONFIG_PATH", config.DefaultPath()),
 	}
+	if err := cfg.loadSavedEnvironment(); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
 }
 
-func loadDotEnv() {
-	path := env("BASETEN_SWITCH_ENV_FILE", homeJoin(".config", "baseten-switch", "env"))
-	b, err := os.ReadFile(path)
+func (cfg *Config) loadSavedEnvironment() error {
+	saved, err := readSavedEnvironment(config.EnvFilePath(), os.Getenv)
 	if err != nil {
-		return
+		return err
 	}
-	for _, line := range strings.Split(string(b), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
+	cfg.savedEnv = saved
+	cfg.BasetenKey = saved.Value("BASETEN_API_KEY")
+	switch strings.ToLower(saved.Value("BASETEN_SWITCH_API_KEY_FALLBACK")) {
+	case "1", "true", "yes":
+		cfg.APIKeyFallback = true
+	default:
+		cfg.APIKeyFallback = false
+	}
+	return nil
+}
+
+func readSavedEnvironment(path string, launchValue func(string) string) (config.EnvFile, error) {
+	saved, err := config.LoadEnvFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read Switch environment file: %w", err)
+	}
+	for _, dest := range providerDestinations {
+		if launchValue(dest.name) != "" {
 			continue
 		}
-		key, val, ok := strings.Cut(line, "=")
-		if !ok {
-			continue
-		}
-		key = strings.TrimSpace(key)
-		val = strings.TrimSpace(val)
-		if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
-			val = val[1 : len(val)-1]
-		}
-		if os.Getenv(key) == "" {
-			os.Setenv(key, val)
+		if value := saved.Value(dest.name); value != "" && strings.TrimRight(value, "/") != dest.defaultURL {
+			return nil, fmt.Errorf("custom %s in the Switch environment file: set %s in the gateway launch environment or remove the saved entry", dest.name, dest.name)
 		}
 	}
+	return saved, nil
 }
 
 // resolvedClientConfig is the per-listener resolved state, computed at
@@ -693,7 +716,7 @@ func newGatewayWithSnapshot(
 		cfg:                  cfg,
 		pricing:              p,
 		analyticsIndex:       analytics.NewIndex(analytics.IndexOptions{}),
-		client:               &http.Client{Timeout: 0, Transport: defaultTransport()},
+		client:               &http.Client{Transport: defaultTransport(), CheckRedirect: auth.CheckSameOriginRedirect},
 		adminListener:        adminListener,
 		clients:              map[string]*clientListener{},
 		groups:               map[string]*listenerGroup{},
@@ -710,10 +733,11 @@ func newGatewayWithSnapshot(
 	g.registerAdmin(adminMux)
 	adminMux.HandleFunc("/", g.adminRoot)
 	g.adminServer = &http.Server{
-		Handler:           adminMux,
-		ReadHeaderTimeout: 30 * time.Second,
-		IdleTimeout:       120 * time.Second,
-		MaxHeaderBytes:    1 << 20,
+		DisableGeneralOptionsHandler: true,
+		Handler:                      localhttp.Loopback(adminMux),
+		ReadHeaderTimeout:            30 * time.Second,
+		IdleTimeout:                  120 * time.Second,
+		MaxHeaderBytes:               1 << 20,
 	}
 	prepared := make([]*listenerGroup, 0, len(resolved))
 	for _, spec := range groupResolved(resolved) {
@@ -841,10 +865,11 @@ func (g *Gateway) prepareGroup(spec groupSpec) (*listenerGroup, error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", g.groupHandle(lg))
 	lg.server = &http.Server{
-		Handler:           mux,
-		ReadHeaderTimeout: 30 * time.Second,
-		IdleTimeout:       120 * time.Second,
-		MaxHeaderBytes:    1 << 20,
+		DisableGeneralOptionsHandler: true,
+		Handler:                      localhttp.ForListener(spec.addr, mux),
+		ReadHeaderTimeout:            30 * time.Second,
+		IdleTimeout:                  120 * time.Second,
+		MaxHeaderBytes:               1 << 20,
 	}
 	return lg, nil
 }
@@ -4842,7 +4867,7 @@ func loadResolvedConfigSnapshot(cfg *Config) (*resolvedConfigSnapshot, error) {
 
 func loadResolvedClientsInto(cfg *Config, f *config.File, path string) ([]resolvedClientConfig, error) {
 	if f.Global.TelemetryDir != "" {
-		cfg.TelemetryDir = config.ExpandPath(f.Global.TelemetryDir)
+		cfg.TelemetryDir = cfg.savedEnv.ExpandPath(f.Global.TelemetryDir)
 	} else if cfg.TelemetryDir == "" {
 		cfg.TelemetryDir = config.DefaultTelemetryDir()
 	}
@@ -5221,21 +5246,26 @@ func validateResponsesStripToolTypes(c config.Client, shape string) error {
 // active config token untouched. Removed listeners retire only after the
 // new topology and active snapshot have been published together.
 //
-// Env-sourced Config fields are refreshed only when the env var is
-// actually set, so values that came from the constructor (test mocks,
-// explicit defaults) are preserved across reloads.
+// Destination and profile settings come from the launch environment. Reload
+// refreshes saved credentials and placeholders for the active configuration.
 func (g *Gateway) reloadConfig() {
 	g.reloadMu.Lock()
 	defer g.reloadMu.Unlock()
 
-	loadDotEnv()
+	candidateCfg := g.runtimeConfig()
+	if candidateCfg.savedEnv != nil {
+		if err := candidateCfg.loadSavedEnvironment(); err != nil {
+			g.noteReloadError(err)
+			fmt.Fprintf(os.Stderr, "[gateway] config reload failed: %v; keeping current listeners\n", err)
+			return
+		}
+	}
 	activeFile, activeRaw, err := readConfigSnapshot(g.activeConfigPath())
 	if err != nil {
 		g.noteReloadError(err)
 		fmt.Fprintf(os.Stderr, "[gateway] config reload failed: %v; keeping current listeners\n", err)
 		return
 	}
-	candidateCfg := g.runtimeConfig()
 	desired, err := loadResolvedClientsInto(&candidateCfg, activeFile, g.activeConfigPath())
 	if err != nil {
 		g.noteReloadError(err)
@@ -5283,19 +5313,7 @@ func (g *Gateway) reloadConfig() {
 
 	// Apply validated auth/environment values only after topology preparation
 	// succeeds, so a rejected reload cannot partially mutate runtime config.
-	applyConfigEnv(activeFile)
-	if v := os.Getenv("BASETEN_API_KEY"); v != "" {
-		candidateCfg.BasetenKey = v
-	}
-	if v := os.Getenv("BASETEN_BASE_URL"); v != "" {
-		candidateCfg.BasetenURL = v
-	}
-	if v := os.Getenv("ANTHROPIC_API_BASE_URL"); v != "" {
-		candidateCfg.AnthropicURL = v
-	}
-	if v := os.Getenv("OPENAI_BASE_URL"); v != "" {
-		candidateCfg.OpenAIURL = v
-	}
+	candidateCfg.applyGlobalAuth(activeFile)
 
 	// Publish every resolver slice, the topology maps, and the active token
 	// under one routing barrier. Requests already holding an old client
@@ -5417,10 +5435,7 @@ func Run(cfg Config) error {
 	resolved := snapshot.clients
 	// Apply global.auth from those same accepted bytes before anything reads
 	// cfg.BasetenKey (pricing hydration, listeners).
-	applyConfigEnv(snapshot.file)
-	if v := os.Getenv("BASETEN_API_KEY"); v != "" {
-		cfg.BasetenKey = v
-	}
+	cfg.applyGlobalAuth(snapshot.file)
 	adminL, err := net.Listen("tcp", cfg.AdminAddr)
 	if err != nil {
 		return fmt.Errorf("bind admin %s: %w", cfg.AdminAddr, err)

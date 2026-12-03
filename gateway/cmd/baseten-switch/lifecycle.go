@@ -22,6 +22,7 @@ import (
 	"github.com/basetenlabs/baseten-switch/gateway/internal/config"
 	"github.com/basetenlabs/baseten-switch/gateway/internal/door"
 	"github.com/basetenlabs/baseten-switch/gateway/internal/launchd"
+	"github.com/basetenlabs/baseten-switch/gateway/internal/localhttp"
 	"github.com/basetenlabs/baseten-switch/gateway/internal/pidfile"
 	"github.com/basetenlabs/baseten-switch/gateway/internal/version"
 
@@ -126,13 +127,27 @@ func (s portState) String() string {
 	return "down"
 }
 
+var localProbeTransport = &http.Transport{}
+
+func localProbeClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Transport:     localProbeTransport,
+		Timeout:       timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+}
+
 func probePort(addr, path, marker string) portState {
 	return probePortTimeout(addr, path, marker, probeTimeout)
 }
 
 func probePortTimeout(addr, path, marker string, timeout time.Duration) portState {
-	client := &http.Client{Timeout: timeout}
-	resp, err := client.Get("http://" + addr + path)
+	endpoint, err := localhttp.DialAddress(addr)
+	if err != nil {
+		return portDown
+	}
+	client := localProbeClient(timeout)
+	resp, err := client.Get(localhttp.EndpointURL(endpoint, path))
 	if err == nil {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		resp.Body.Close()
@@ -141,7 +156,7 @@ func probePortTimeout(addr, path, marker string, timeout time.Duration) portStat
 		}
 		return portForeign
 	}
-	conn, derr := net.DialTimeout("tcp", addr, timeout)
+	conn, derr := net.DialTimeout("tcp", endpoint.String(), timeout)
 	if derr == nil {
 		conn.Close()
 		return portForeign
@@ -212,6 +227,10 @@ func cmdUp(args []string) int {
 	lc, err := resolveLifecycle()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if err := verifyRouterLaunch(lc.path); err != nil {
+		fmt.Fprintf(os.Stderr, "up: %v\n", err)
 		return 1
 	}
 	if install {
@@ -943,8 +962,12 @@ func authUnavailableFallbackLine(adminAddr string, routerUp bool) string {
 }
 
 func getJSON(addr, path string, v any) error {
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Get("http://" + addr + path)
+	endpoint, err := localhttp.DialAddress(addr)
+	if err != nil {
+		return err
+	}
+	client := localProbeClient(5 * time.Second)
+	resp, err := client.Get(localhttp.EndpointURL(endpoint, path))
 	if err != nil {
 		return err
 	}

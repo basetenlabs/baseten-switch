@@ -49,12 +49,12 @@ func TestUnresolvedPlaceholders(t *testing.T) {
 			},
 		},
 	}
-	got := UnresolvedPlaceholders(f)
+	got := UnresolvedPlaceholders(f, nil)
 	if len(got) != 1 || got[0] != "TEST_PF_UNSET" {
 		t.Fatalf("UnresolvedPlaceholders = %v, want [TEST_PF_UNSET] (parked client excluded)", got)
 	}
 	var buf bytes.Buffer
-	warnUnresolvedPlaceholders(f, &buf)
+	warnUnresolvedPlaceholders(f, nil, &buf)
 	out := buf.String()
 	if strings.Count(out, "\n") != 1 {
 		t.Fatalf("want exactly one warning line, got:\n%s", out)
@@ -70,17 +70,13 @@ func TestUnresolvedPlaceholders(t *testing.T) {
 	}
 }
 
-// TestApplyGlobalAuthAtStartup verifies the startup/PUT symmetry fix: a
-// ${VAR} key set via global.auth in gateway.yaml lands in the process env
-// and on cfg.BasetenKey without an admin PUT.
 func TestApplyGlobalAuthAtStartup(t *testing.T) {
 	t.Setenv("TEST_PF_BASETEN_SWITCH_KEY", "sk-boot-42")
 	t.Setenv("BASETEN_API_KEY", "")
-	path := writeYAML(t, "global:\n  auth:\n    baseten: ${TEST_PF_BASETEN_SWITCH_KEY}\nclients: []\n")
-	cfg := Config{ConfigPath: path}
-	applyGlobalAuth(&cfg)
-	if got := os.Getenv("BASETEN_API_KEY"); got != "sk-boot-42" {
-		t.Fatalf("BASETEN_API_KEY = %q, want sk-boot-42", got)
+	cfg := Config{}
+	cfg.applyGlobalAuth(&config.File{Global: config.Global{Auth: map[string]string{"baseten": "${TEST_PF_BASETEN_SWITCH_KEY}"}}})
+	if os.Getenv("BASETEN_API_KEY") != "" {
+		t.Fatal("configured fallback key was exported into the process")
 	}
 	if cfg.BasetenKey != "sk-boot-42" {
 		t.Fatalf("cfg.BasetenKey = %q, want sk-boot-42", cfg.BasetenKey)
@@ -89,9 +85,8 @@ func TestApplyGlobalAuthAtStartup(t *testing.T) {
 
 func TestApplyGlobalAuthUnsetPlaceholderStaysEmpty(t *testing.T) {
 	t.Setenv("BASETEN_API_KEY", "")
-	path := writeYAML(t, "global:\n  auth:\n    baseten: ${TEST_PF_NO_SUCH_KEY}\nclients: []\n")
-	cfg := Config{ConfigPath: path}
-	applyGlobalAuth(&cfg)
+	cfg := Config{}
+	cfg.applyGlobalAuth(&config.File{Global: config.Global{Auth: map[string]string{"baseten": "${TEST_PF_NO_SUCH_KEY}"}}})
 	if got := os.Getenv("BASETEN_API_KEY"); got != "" {
 		t.Fatalf("BASETEN_API_KEY = %q, want empty (placeholder unset)", got)
 	}
@@ -100,11 +95,11 @@ func TestApplyGlobalAuthUnsetPlaceholderStaysEmpty(t *testing.T) {
 	}
 }
 
-func TestApplyGlobalAuthMissingFileIsNoop(t *testing.T) {
-	cfg := Config{ConfigPath: filepath.Join(t.TempDir(), "no-such.yaml"), BasetenKey: "keep"}
-	applyGlobalAuth(&cfg)
+func TestApplyGlobalAuthPreservesDirectKeyWithoutOverride(t *testing.T) {
+	cfg := Config{BasetenKey: "keep"}
+	cfg.applyGlobalAuth(&config.File{})
 	if cfg.BasetenKey != "keep" {
-		t.Fatalf("cfg.BasetenKey = %q, want keep", cfg.BasetenKey)
+		t.Fatal("unspecified fallback key replaced the configured key")
 	}
 }
 

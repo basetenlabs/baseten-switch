@@ -701,7 +701,15 @@ func cmdGatewayStart(args []string) int {
 			os.Setenv("BASETEN_SWITCH_CONFIG_PATH", p)
 		}
 	}
-	cfg := gateway.LoadConfig()
+	if err := verifyRouterLaunch(envDefault("BASETEN_SWITCH_CONFIG_PATH", config.DefaultPath())); err != nil {
+		fmt.Fprintf(os.Stderr, "gateway start: %v\n", err)
+		return 1
+	}
+	cfg, err := gateway.LoadConfig()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "gateway start: %v\n", err)
+		return 1
+	}
 	if isGatewayUp(cfg, port) {
 		fmt.Fprintf(os.Stderr, "gateway already running on 127.0.0.1:%d\n", port)
 		return 0
@@ -710,7 +718,6 @@ func cmdGatewayStart(args []string) int {
 		fmt.Fprintf(os.Stderr, "gateway start: fallback policy config migration failed: %v\n", err)
 		return 1
 	}
-	cfg = gateway.LoadConfig()
 	if foreground {
 		return runForeground(cfg)
 	}

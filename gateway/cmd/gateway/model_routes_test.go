@@ -14,7 +14,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -1005,47 +1004,6 @@ func TestModelRouteConfigValidation(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("error %q does not contain %q", err, tc.wantErr)
-			}
-		})
-	}
-}
-
-func TestAdminConfigPutRejectsInvalidRouteFields(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "gateway.yaml")
-	original := []byte("global:\n  routing_enabled: true\nclients: []\n")
-	if err := os.WriteFile(path, original, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	g := &Gateway{cfg: Config{ConfigPath: path}}
-	for _, tc := range []struct {
-		name string
-		body string
-		want string
-	}{
-		{
-			name: "exact model_routes key",
-			body: `{"global":{"routing_enabled":true},"clients":[{"name":"claude-code","protocol_shape":"anthropic","model_routes":{"claude-opus-4-8":"native"}}]}`,
-			want: "model_routes key",
-		},
-		{
-			name: "trailing JSON document",
-			body: `{"global":{"routing_enabled":true},"clients":[]} {}`,
-			want: "multiple JSON values",
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodPut, "/v1/admin/config", strings.NewReader(tc.body))
-			rec := httptest.NewRecorder()
-			g.adminConfig(rec, req)
-			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), tc.want) {
-				t.Fatalf("status=%d body=%s, want 400 containing %q", rec.Code, rec.Body.String(), tc.want)
-			}
-			got, err := os.ReadFile(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !bytes.Equal(got, original) {
-				t.Fatalf("rejected PUT changed config:\n%s", got)
 			}
 		})
 	}

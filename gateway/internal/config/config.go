@@ -686,14 +686,37 @@ func ValidateReasoningPolicy(policy ReasoningPolicy) error {
 
 var placeholderRe = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
 
-func Expand(s string) string {
+// EnvFile holds saved settings for explicit lookups. They are never exported
+// into the process or inherited by child processes.
+type EnvFile map[string]string
+
+func (e EnvFile) Value(name string) string {
+	if value := os.Getenv(name); value != "" {
+		return value
+	}
+	value := e[name]
+	if len(value) >= 2 && ((value[0] == '"' && value[len(value)-1] == '"') || (value[0] == '\'' && value[len(value)-1] == '\'')) {
+		value = value[1 : len(value)-1]
+	}
+	return value
+}
+
+func (e EnvFile) Expand(s string) string {
 	return placeholderRe.ReplaceAllStringFunc(s, func(m string) string {
-		return os.Getenv(m[2 : len(m)-1])
+		return e.Value(m[2 : len(m)-1])
 	})
 }
 
+func Expand(s string) string {
+	return EnvFile(nil).Expand(s)
+}
+
 func ExpandPath(s string) string {
-	s = Expand(s)
+	return EnvFile(nil).ExpandPath(s)
+}
+
+func (e EnvFile) ExpandPath(s string) string {
+	s = e.Expand(s)
 	if strings.HasPrefix(s, "~") {
 		home, err := os.UserHomeDir()
 		if err == nil {
@@ -898,6 +921,23 @@ func EnvFilePath() string {
 	return filepath.Join(home, ".config", "baseten-switch", "env")
 }
 
+func (f *File) RedactLiteralCredentials() {
+	display := func(value string) string {
+		if value == "" || placeholderRe.FindString(value) == value {
+			return value
+		}
+		return "[redacted]"
+	}
+	for provider, value := range f.Global.Auth {
+		f.Global.Auth[provider] = display(value)
+	}
+	for i := range f.Clients {
+		if token := f.Clients[i].AuthToken; token != nil {
+			token.Value = display(token.Value)
+		}
+	}
+}
+
 func (f *File) CollectPlaceholders() []string {
 	seen := map[string]bool{}
 	add := func(s string) {
@@ -940,8 +980,8 @@ type SecretEntry struct {
 	Resolved bool   `json:"resolved"`
 }
 
-func LoadEnvFile(path string) (map[string]string, error) {
-	out := map[string]string{}
+func LoadEnvFile(path string) (EnvFile, error) {
+	out := EnvFile{}
 	f, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -963,41 +1003,4 @@ func LoadEnvFile(path string) (map[string]string, error) {
 		out[strings.TrimSpace(k)] = strings.TrimSpace(v)
 	}
 	return out, sc.Err()
-}
-
-func SaveEnvFile(path string, env map[string]string) error {
-	keys := make([]string, 0, len(env))
-	for k := range env {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	var b strings.Builder
-	for _, k := range keys {
-		b.WriteString(k)
-		b.WriteByte('=')
-		b.WriteString(env[k])
-		b.WriteByte('\n')
-	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".env.*")
-	if err != nil {
-		return err
-	}
-	if _, err := tmp.WriteString(b.String()); err != nil {
-		tmp.Close()
-		os.Remove(tmp.Name())
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		os.Remove(tmp.Name())
-		return err
-	}
-	if err := os.Chmod(tmp.Name(), 0o600); err != nil {
-		os.Remove(tmp.Name())
-		return err
-	}
-	return os.Rename(tmp.Name(), path)
 }

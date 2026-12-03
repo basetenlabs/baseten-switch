@@ -154,6 +154,7 @@ func TestAuthHealthRefreshFailed(t *testing.T) {
 	cfg.BasetenKey = ""
 	cfg.APIKeyFallback = false
 	cfg.OAuthProfile = "p"
+	cfg.OAuthHost = tokenSrv.srv.URL
 	writeOAuthProfile(t, tokenSrv.srv.URL, "rt-dead")
 
 	g, adminL, _ := newGateway(t, cfg, resolvedAnthropicBaseten(t))
@@ -256,6 +257,7 @@ func TestAuthHealthClearsOnRelogin(t *testing.T) {
 	cfg.BasetenKey = ""
 	cfg.APIKeyFallback = false
 	cfg.OAuthProfile = "p"
+	cfg.OAuthHost = tokenSrv.srv.URL
 	writeOAuthProfile(t, tokenSrv.srv.URL, "rt-dead")
 
 	g, adminL, _ := newGateway(t, cfg, resolvedAnthropicBaseten(t))
@@ -317,6 +319,7 @@ func TestAuthDeadCredentialEngagesFallbackRoute(t *testing.T) {
 	cfg.BasetenKey = ""
 	cfg.APIKeyFallback = false
 	cfg.OAuthProfile = "p"
+	cfg.OAuthHost = tokenSrv.srv.URL
 	writeOAuthProfile(t, tokenSrv.srv.URL, "rt-dead")
 
 	rc := resolvedOpenAIBaseten(t, "codex", "baseten")

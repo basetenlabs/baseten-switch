@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/basetenlabs/baseten-switch/gateway/cmd/gateway"
 	"github.com/basetenlabs/baseten-switch/gateway/internal/auth"
 	"github.com/basetenlabs/baseten-switch/gateway/internal/pidfile"
 )
@@ -33,6 +34,14 @@ func authReloadFixture(t *testing.T, fault string) (string, *string, *int) {
 		switch r.URL.Path {
 		case "/v1/admin/status":
 			snapshots++
+			raw, err := io.ReadAll(r.Body)
+			if err != nil || len(raw) != 0 || r.Method != http.MethodGet || r.URL.RawQuery != "" || r.Header.Get("Authorization") != "" {
+				t.Error("router identity check must be a credential-free GET")
+			}
+			if fault == "status unavailable" {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			cfg, pid, boot := path, os.Getpid(), "synthetic-boot"
 			if fault == "foreign config" {
 				cfg += ".other"
@@ -43,7 +52,11 @@ func authReloadFixture(t *testing.T, fault string) (string, *string, *int) {
 			if fault == "restarted" && snapshots > 1 {
 				boot = "replacement-boot"
 			}
-			json.NewEncoder(w).Encode(map[string]any{"config_path": cfg, "router_pid": pid, "router_boot_id": boot})
+			capability := gateway.LocalSavedAPIKeyCapability
+			if fault == "legacy" {
+				capability = "saved_api_key"
+			}
+			json.NewEncoder(w).Encode(map[string]any{"config_path": cfg, "router_pid": pid, "router_boot_id": boot, "capabilities": []string{capability}})
 		case "/v1/admin/auth/reload":
 			posts++
 			raw, _ := io.ReadAll(r.Body)
@@ -120,9 +133,9 @@ func TestAuthCommandsConfirmStoredKeyBeforeReturning(t *testing.T) {
 }
 
 func TestAuthCommandUnconfirmedRuntimePreservesSavedCredential(t *testing.T) {
-	for _, fault := range []string{"foreign config", "foreign pid", "restarted", "unsupported", "rejected", "malformed", "incomplete", "stale selection", "timeout"} {
+	for _, fault := range []string{"restarted", "unsupported", "rejected", "malformed", "incomplete", "stale selection", "timeout"} {
 		t.Run(fault, func(t *testing.T) {
-			path, _, posts := authReloadFixture(t, fault)
+			path, _, _ := authReloadFixture(t, fault)
 			if fault == "timeout" {
 				old := authReloadHTTPTimeout
 				authReloadHTTPTimeout = 20 * time.Millisecond
@@ -142,10 +155,64 @@ func TestAuthCommandUnconfirmedRuntimePreservesSavedCredential(t *testing.T) {
 			if strings.Contains(out.String()+errOut.String(), key) || strings.Contains(errOut.String(), "synthetic-upstream-secret") {
 				t.Fatal("credential or remote body leaked")
 			}
-			if (fault == "foreign config" || fault == "foreign pid") && *posts != 0 {
-				t.Fatal("foreign router was mutated")
+		})
+	}
+}
+
+func TestSavedKeyRequiresLocalManagementBeforeChangingStorage(t *testing.T) {
+	for _, fault := range []string{"legacy", "foreign config", "foreign pid", "status unavailable", "missing pid", "stale pid", "corrupt pid"} {
+		t.Run(fault, func(t *testing.T) {
+			path, _, posts := authReloadFixture(t, fault)
+			switch fault {
+			case "missing pid":
+				if err := os.Remove(gatewayPidfilePath()); err != nil {
+					t.Fatal(err)
+				}
+			case "stale pid":
+				if err := pidfile.WriteAt(gatewayPidfilePath(), 2147483647); err != nil {
+					t.Fatal(err)
+				}
+			case "corrupt pid":
+				if err := os.WriteFile(gatewayPidfilePath(), []byte("invalid"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			const existing = "synthetic-existing-key"
+			if err := auth.SaveSavedAPIKey(path, existing); err != nil {
+				t.Fatal(err)
+			}
+			for _, action := range []string{"set", "remove"} {
+				var out, errOut bytes.Buffer
+				if code := cmdAuthAPIKey([]string{action}, strings.NewReader("synthetic-replacement-key"), &out, &errOut); code != 1 {
+					t.Fatalf("%s returned %d", action, code)
+				}
+				if got, err := auth.LoadSavedAPIKey(path); err != nil || got != existing || *posts != 0 {
+					t.Fatal("unverified router allowed a storage mutation or reload")
+				}
+				if strings.Contains(out.String()+errOut.String(), "synthetic-") {
+					t.Fatal("command output included credential data")
+				}
+				if fault == "legacy" && !strings.Contains(errOut.String(), "upgrade and restart") {
+					t.Fatal("upgrade action missing from legacy router error")
+				}
 			}
 		})
+	}
+}
+
+func TestSavedKeyRefusesAmbiguousOfflineAddress(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gateway.yaml")
+	t.Setenv("BASETEN_SWITCH_CONFIG_PATH", path)
+	t.Setenv("BASETEN_SWITCH_GATEWAY_PIDFILE", filepath.Join(t.TempDir(), "absent.pid"))
+	for _, addr := range []string{"localhost:", "localhost:0", "127.0.0.1:http", "192.0.2.1:1234"} {
+		t.Setenv("BASETEN_SWITCH_ADMIN_ADDR", addr)
+		var out, errOut bytes.Buffer
+		if rc := cmdAuthAPIKey([]string{"set"}, strings.NewReader("synthetic-key"), &out, &errOut); rc != 1 {
+			t.Errorf("unusable admin address %q allowed a change", addr)
+		}
+		if got, err := auth.LoadSavedAPIKey(path); err != nil || got != "" {
+			t.Fatal("unusable admin address changed the credential store")
+		}
 	}
 }
 

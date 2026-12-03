@@ -57,6 +57,8 @@ struct SavedAPIKeyView: View {
                 if isPreview || state.variant.channel == .preview {
                     Text("Authentication changes are disabled in Preview.")
                         .font(.caption).foregroundStyle(.secondary)
+                } else if let message = state.savedKeyCompatibilityMessage {
+                    Text(message).font(.caption).foregroundStyle(.secondary)
                 }
             }
             .padding(6)

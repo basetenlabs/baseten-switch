@@ -26,7 +26,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -41,6 +40,7 @@ import (
 	"github.com/basetenlabs/baseten-switch/gateway/internal/config"
 	"github.com/basetenlabs/baseten-switch/gateway/internal/door"
 	"github.com/basetenlabs/baseten-switch/gateway/internal/launchd"
+	"github.com/basetenlabs/baseten-switch/gateway/internal/localhttp"
 	"github.com/basetenlabs/baseten-switch/gateway/internal/pidfile"
 	"github.com/basetenlabs/baseten-switch/gateway/internal/route"
 	"github.com/basetenlabs/baseten-switch/gateway/internal/telemetry"
@@ -468,15 +468,7 @@ func doctorConfigChecks(add addCheck, cfgPath string, cfgErr error, f *config.Fi
 		add("config", "door", docOK, fmt.Sprintf("door section present (%d port(s))", doorSpecCount), "")
 	}
 
-	// Placeholder resolution mirrors the gateway preflight, plus the
-	// env file the gateway loads into its environment before that
-	// check runs (loadDotEnv).
-	var unresolved []string
-	for _, name := range gateway.UnresolvedPlaceholders(f) {
-		if envFile[name] == "" {
-			unresolved = append(unresolved, name)
-		}
-	}
+	unresolved := gateway.UnresolvedPlaceholders(f, envFile)
 	if len(unresolved) > 0 {
 		add("config", "placeholders", docWarn,
 			fmt.Sprintf("unresolved ${VAR} reference(s): %s (they expand to empty)", strings.Join(unresolved, ", ")),
@@ -498,7 +490,7 @@ type doctorStoreAuth struct {
 	ready    bool
 }
 
-func doctorAuthCheck(add addCheck, f *config.File, unresolved []string, envFile map[string]string, envFilePath string, routerAuth doctorRouterAuth, routerAuthKnown bool) doctorStoreAuth {
+func doctorAuthCheck(add addCheck, f *config.File, unresolved []string, envFile config.EnvFile, envFilePath string, routerAuth doctorRouterAuth, routerAuthKnown bool) doctorStoreAuth {
 	path, _ := resolveConfigPath()
 	key, keyErr := auth.LoadSavedAPIKey(path)
 	if keyErr != nil {
@@ -513,7 +505,7 @@ func doctorAuthCheck(add addCheck, f *config.File, unresolved []string, envFile 
 		add("auth", "signin", docFail, "router still reports a saved Switch API key, but the saved key is absent; credential change pending; stored: no saved Switch API key; active router: saved Switch API key", "baseten-switch auth reload")
 		return doctorStoreAuth{}
 	}
-	profile := doctorEnvValue("BASETEN_SWITCH_OAUTH_PROFILE", envFile)
+	profile := os.Getenv("BASETEN_SWITCH_OAUTH_PROFILE")
 	if routerAuthKnown {
 		profile = routerAuth.Profile
 	}
@@ -583,7 +575,7 @@ func doctorAuthCheck(add addCheck, f *config.File, unresolved []string, envFile 
 		} else {
 			finding += " and API-key fallback is disabled"
 		}
-		if doctorEnvValue("BASETEN_API_KEY", envFile) != "" && doctorAPIKeyFallbackEnabled(envFile) {
+		if envFile.Value("BASETEN_API_KEY") != "" && doctorAPIKeyFallbackEnabled(envFile) {
 			finding += "; the current shell's BASETEN_API_KEY fallback is not loaded by the running router"
 		}
 		status := docWarn
@@ -598,7 +590,7 @@ func doctorAuthCheck(add addCheck, f *config.File, unresolved []string, envFile 
 
 	// Not signed in. The environment fallback is usable only when both the
 	// key and its explicit opt-in flag resolve, matching the router.
-	apiKey := doctorEnvValue("BASETEN_API_KEY", envFile)
+	apiKey := envFile.Value("BASETEN_API_KEY")
 	apiKeyFallback := doctorAPIKeyFallbackEnabled(envFile)
 	if apiKey != "" && apiKeyFallback {
 		add("auth", "signin", docOK, "no profile sign-in, but the enabled BASETEN_API_KEY fallback is usable", "")
@@ -632,19 +624,6 @@ func doctorAuthCheck(add addCheck, f *config.File, unresolved []string, envFile 
 	return doctorStoreAuth{}
 }
 
-// doctorEnvValue mirrors the gateway's process-environment-first lookup over
-// the Switch env file without mutating the doctor process environment.
-func doctorEnvValue(name string, envFile map[string]string) string {
-	if value := os.Getenv(name); value != "" {
-		return value
-	}
-	value := envFile[name]
-	if len(value) >= 2 && ((value[0] == '"' && value[len(value)-1] == '"') || (value[0] == '\'' && value[len(value)-1] == '\'')) {
-		value = value[1 : len(value)-1]
-	}
-	return value
-}
-
 type doctorRouterAuth struct {
 	SignedIn         bool   `json:"signed_in"`
 	AuthType         string `json:"auth_type"`
@@ -665,7 +644,7 @@ func doctorRouterAuthSnapshot(adminAddr string, routerUp bool) (doctorRouterAuth
 	if !routerUp {
 		return doctorRouterAuth{}, false
 	}
-	body, ok := doctorAdminGetOK(&http.Client{Timeout: 2 * time.Second}, adminAddr, "/v1/admin/status")
+	body, ok := doctorAdminGetOK(localProbeClient(2*time.Second), adminAddr, "/v1/admin/status")
 	if !ok {
 		return doctorRouterAuth{}, false
 	}
@@ -678,8 +657,8 @@ func doctorRouterAuthSnapshot(adminAddr string, routerUp bool) (doctorRouterAuth
 	return *payload.Auth, true
 }
 
-func doctorAPIKeyFallbackEnabled(envFile map[string]string) bool {
-	switch strings.ToLower(doctorEnvValue("BASETEN_SWITCH_API_KEY_FALLBACK", envFile)) {
+func doctorAPIKeyFallbackEnabled(envFile config.EnvFile) bool {
+	switch strings.ToLower(envFile.Value("BASETEN_SWITCH_API_KEY_FALLBACK")) {
 	case "1", "true", "yes":
 		return true
 	default:
@@ -941,7 +920,7 @@ func doctorRouterChecks(add addCheck, adminAddr string, state portState, allowSt
 		return nil
 	}
 
-	httpC := &http.Client{Timeout: 2 * time.Second}
+	httpC := localProbeClient(2 * time.Second)
 	body, ok := doctorAdminGetOK(httpC, adminAddr, "/v1/admin/status")
 	if !ok {
 		add("router", "status", docFail, fmt.Sprintf("admin /v1/admin/status unreachable at %s", adminAddr),
@@ -1070,7 +1049,11 @@ func doctorRouterClientChecks(add addCheck, st *doctorAdminStatus) {
 }
 
 func dialOK(addr string) bool {
-	c, err := net.DialTimeout("tcp", addr, time.Second)
+	endpoint, err := localhttp.DialAddress(addr)
+	if err != nil {
+		return false
+	}
+	c, err := net.DialTimeout("tcp", endpoint.String(), time.Second)
 	if err != nil {
 		return false
 	}
@@ -1863,7 +1846,7 @@ func doctorE2EChecks(add addCheck, o doctorOpts, doorSpecs []door.Config, doorUp
 			return
 		}
 	}
-	httpC := &http.Client{Timeout: time.Duration(o.timeoutSec) * time.Second}
+	httpC := localProbeClient(time.Duration(o.timeoutSec) * time.Second)
 	for _, t := range targets {
 		port := portOf(t.BindAddr)
 		pathLabel := "the door"
