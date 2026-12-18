@@ -296,7 +296,7 @@ func (request telemetryRequestCaptureV1) event(
 		attempt.effectiveProvider == pricing.ProviderBaseten,
 	)
 	var nativeCounterfactual *telemetry.CostSnapshotV1
-	if attempt.effectiveProvider == "baseten" {
+	if attempt.effectiveProvider == pricing.ProviderBaseten && request.requestClassification == nil {
 		nativeQuote := request.nativeQuote
 		if request.nativePricingUnsupported {
 			nativeQuote = unpricedQuote(nativeQuote)

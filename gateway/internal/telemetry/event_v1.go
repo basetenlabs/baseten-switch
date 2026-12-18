@@ -185,6 +185,7 @@ const (
 	RequestClassificationKindClaudeAutoPermissionCheck = "claude_auto_permission_check"
 	RequestClassificationDetectorClaudeAutoV1          = "claude_auto_v1"
 	RequestClassificationRoutingActionNativeAnthropic  = "native_anthropic"
+	RequestClassificationRoutingActionBaseten          = "baseten"
 )
 
 const (
@@ -349,9 +350,13 @@ func (e EventV1) Validate() error {
 		return err
 	}
 	if e.RequestClassification != nil {
+		provider := "anthropic"
+		if e.RequestClassification.RoutingAction == RequestClassificationRoutingActionBaseten {
+			provider = "baseten"
+		}
 		switch {
-		case e.EffectiveProvider != "anthropic":
-			return errors.New("telemetry classified Auto request requires effective_provider=anthropic")
+		case e.EffectiveProvider != provider:
+			return fmt.Errorf("telemetry classified Auto request requires effective_provider=%s", provider)
 		case e.Fallback.Attempted || e.Fallback.Count != 0 ||
 			e.Fallback.Trigger != nil || e.Fallback.SuppressedReason != nil ||
 			e.Fallback.ModelSource != nil:
@@ -395,7 +400,8 @@ func (classification *RequestClassificationV1) validate() error {
 			classification.Detector,
 		)
 	}
-	if classification.RoutingAction != RequestClassificationRoutingActionNativeAnthropic {
+	if classification.RoutingAction != RequestClassificationRoutingActionNativeAnthropic &&
+		classification.RoutingAction != RequestClassificationRoutingActionBaseten {
 		return fmt.Errorf(
 			"telemetry request_classification routing_action = %q is invalid",
 			classification.RoutingAction,

@@ -21,7 +21,7 @@ func TestDesktopDiscoveryEvidenceRequiresSuccessfulCurrentList(t *testing.T) {
 	g, cl := noNativeTestGateway(t, "http://example.invalid", "http://example.invalid")
 	g.clients = map[string]*clientListener{config.ClaudeDesktopClientName: cl}
 	g.activeConfigFile = noNativePolicyFile()
-	for _, target := range []string{"/unknown", "/v1/models?limit=bad", "/v1/models?limit=1", "/v1/models?after_id=" + desktopModelID("claude-baseten-beta", "example/Beta")} {
+	for _, target := range []string{"/unknown", "/v1/models?limit=bad", "/v1/models?limit=1", "/v1/models?after_id=" + DesktopModelID("claude-baseten-beta", "example/Beta")} {
 		g.handleClient(cl, httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, target, nil))
 		if g.activeRoutingState().desktopModelDiscovery != nil {
 			t.Fatalf("%s recorded discovery", target)
@@ -78,7 +78,7 @@ func TestDesktopDiscoveryEvidenceRequiresSuccessfulCurrentList(t *testing.T) {
 
 func TestDesktopModelIDStableIdentity(t *testing.T) {
 	const want = "claude-baseten-model-92579695905743316876903764038803629199238914049400643556788923899124521378697"
-	if got := desktopModelID("claude-baseten-alpha", "example/Alpha"); got != want {
+	if got := DesktopModelID("claude-baseten-alpha", "example/Alpha"); got != want {
 		t.Fatalf("stable ID changed: %q", got)
 	}
 	seen := map[string]bool{}
@@ -90,7 +90,7 @@ func TestDesktopModelIDStableIdentity(t *testing.T) {
 		{"claude-baseten-another", "example/DeepSeek"},
 		{"a", "bc"}, {"ab", "c"},
 	} {
-		id := desktopModelID(pair[0], pair[1])
+		id := DesktopModelID(pair[0], pair[1])
 		if len(id) > 255 || !strings.HasPrefix(id, desktopModelIDPrefix) {
 			t.Fatalf("invalid discovery ID %q", id)
 		}

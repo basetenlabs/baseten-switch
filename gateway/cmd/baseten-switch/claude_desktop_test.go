@@ -7,10 +7,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 
+	"github.com/basetenlabs/baseten-switch/gateway/cmd/gateway"
 	"github.com/basetenlabs/baseten-switch/gateway/internal/config"
 )
 
@@ -299,6 +301,55 @@ func TestClaudeDesktopStatusSeparatesRuntimeAuthAndRequestEvidence(t *testing.T)
 	}
 }
 
+func TestClaudeDesktopStatusProjectsSelectedReviewer(t *testing.T) {
+	t.Setenv("BASETEN_SWITCH_ADMIN_ADDR", "127.0.0.1:0")
+	path := filepath.Join(t.TempDir(), "gateway.yaml")
+	for _, optedIn := range []bool{false, true} {
+		fixture := `
+global:
+  routing_enabled: false
+clients:
+  - name: claude-desktop
+    enabled: true
+    bind_addr: 127.0.0.1:45274
+    protocol_shape: anthropic
+    allow_native: false
+    model_aliases:
+      claude-baseten-z: example/classifier
+      claude-baseten-review: example/classifier
+    model_picker:
+      enabled: true
+      models:
+        - alias: claude-baseten-z
+        - alias: claude-baseten-review
+`
+		if optedIn {
+			fixture += "    auto_mode_classifier_model: example/classifier\n"
+		}
+		if err := os.WriteFile(path, []byte(fixture), 0600); err != nil {
+			t.Fatal(err)
+		}
+		status, err := readClaudeDesktopStatus(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if status.Connection.AutoMode != optedIn {
+			t.Fatalf("auto_mode = %v, want %v", status.Connection.AutoMode, optedIn)
+		}
+		reviewer := status.Connection.AutoModeClassifier
+		if !optedIn {
+			if reviewer != nil {
+				t.Fatalf("opted-out status published reviewer: %+v", reviewer)
+			}
+			continue
+		}
+		if want := gateway.DesktopModelID("claude-baseten-review", "example/classifier"); reviewer == nil ||
+			reviewer.Model != "example/classifier" || reviewer.ModelID != want {
+			t.Fatalf("reviewer = %+v, want the Desktop discovery ID %q", reviewer, want)
+		}
+	}
+}
+
 func TestClaudeDesktopStatusPreservesIncompleteRequestEvidence(t *testing.T) {
 	for _, test := range []struct {
 		name, response, wantState, wantReason string
@@ -378,5 +429,197 @@ func TestClaudeCodeAdapterNeverSelectsDesktopAsLegacyFallback(t *testing.T) {
 	file.Clients = append(file.Clients, config.Client{Name: "custom-code", ProtocolShape: "anthropic"})
 	if name, err := claudeTargetClientName(file); err != nil || name != "custom-code" {
 		t.Fatalf("legacy custom client behavior changed: %q %v", name, err)
+	}
+}
+
+func TestClaudeDesktopReviewerUsesJournalAndPreservesOtherSettings(t *testing.T) {
+	env := newSubagentTestEnv(t, false)
+	desktopSuccess(t, "setup")
+	desktopSuccess(t, "models", "add", config.ClaudeAutoModeReviewerPreset)
+	before, err := config.Load(env.cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeCode, _ := json.Marshal(before.Clients[0])
+	beforePicker, _ := json.Marshal(desktopConfigClient(before).ModelPicker)
+	beforeAliases, _ := json.Marshal(desktopConfigClient(before).ModelAliases)
+	settings, _ := os.ReadFile(env.settings)
+	first := desktopSuccess(t, "reviewer", "on", "--operation-id", "desktop-reviewer-on")
+	if first.Client != config.ClaudeDesktopClientName || first.Operation != "set_claude_desktop_reviewer" || first.Key != "auto_mode_classifier_model" || first.RequestedTarget != config.ClaudeAutoModeReviewerPreset || !first.Applied || first.IdentityStrength != mutationIdentityExact {
+		t.Fatalf("wrong reviewer receipt: %#v", first)
+	}
+	for _, enabled := range []bool{true, false} {
+		if !enabled {
+			receipt := desktopSuccess(t, "reviewer", "off")
+			if receipt.RequestedTarget != "off" || receipt.Operation != first.Operation || receipt.Key != first.Key {
+				t.Fatalf("wrong opt-out receipt: %#v", receipt)
+			}
+		}
+		file, err := config.Load(env.cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := desktopConfigClient(file)
+		if (client.AutoModeClassifierModel == config.ClaudeAutoModeReviewerPreset) != enabled || (!enabled && client.AutoModeClassifierModel != "") {
+			t.Fatalf("enabled=%t: wrong saved reviewer %q", enabled, client.AutoModeClassifierModel)
+		}
+		code, _ := json.Marshal(file.Clients[0])
+		picker, _ := json.Marshal(client.ModelPicker)
+		aliases, _ := json.Marshal(client.ModelAliases)
+		afterSettings, _ := os.ReadFile(env.settings)
+		if !bytes.Equal(beforeCode, code) || !bytes.Equal(beforePicker, picker) || !bytes.Equal(beforeAliases, aliases) || !bytes.Equal(settings, afterSettings) {
+			t.Fatal("reviewer changed conversation models, aliases or Claude Code settings")
+		}
+	}
+	if err := os.Remove(env.cfgPath); err != nil {
+		t.Fatal(err)
+	}
+	replay := desktopSuccess(t, "reviewer", "on", "--operation-id", "desktop-reviewer-on")
+	if replay.RequestFingerprint != first.RequestFingerprint {
+		t.Fatal("reviewer terminal replay changed request identity")
+	}
+}
+
+func TestClaudeDesktopReviewerConfirmedAddIsOneOrderedChange(t *testing.T) {
+	env := newSubagentTestEnv(t, false)
+	desktopSuccess(t, "setup")
+	desktopSuccess(t, "models", "add", "example/main")
+	desktopSuccess(t, "models", "add", "example/second")
+	load := func() *config.File {
+		t.Helper()
+		f, err := config.Load(env.cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	settings, _ := os.ReadFile(env.settings)
+	code, _ := json.Marshal(load().Clients[0])
+	before, _ := os.ReadFile(env.cfgPath)
+	args := []string{"reviewer", "on", "--add-model", "--operation-id", "reviewer-with-model"}
+	result := desktopSuccess(t, args...)
+	after, _ := os.ReadFile(env.cfgPath)
+	if result.Operation != "enable_claude_desktop_reviewer_with_model" || !result.Applied ||
+		result.PreviousDesiredConfigHash != exactConfigHash(before) || result.ActiveConfigHash != exactConfigHash(after) {
+		t.Fatalf("expected one receipt for the entire change: %+v", result)
+	}
+	desktop := desktopConfigClient(load())
+	rows := desktop.ModelPicker.Models
+	if len(rows) != 3 || rows[0].Alias != "claude-baseten-main" || rows[1].Alias != "claude-baseten-second" ||
+		desktop.ModelAliases[rows[2].Alias] != config.ClaudeAutoModeReviewerPreset ||
+		desktop.AutoModeClassifierModel != config.ClaudeAutoModeReviewerPreset {
+		t.Fatalf("expected reviewer appended after the original rows: %v", rows)
+	}
+	if replay := desktopSuccess(t, args...); replay.RequestFingerprint != result.RequestFingerprint {
+		t.Fatal("confirmed add did not replay the same request")
+	}
+	if rc, _ := desktopCommand(t, "reviewer", "on", "--operation-id", "reviewer-with-model", "--json"); rc == 0 {
+		t.Fatal("unconfirmed enable reused a confirmed add receipt")
+	}
+	desktopSuccess(t, "reviewer", "on", "--add-model")
+	repeated, _ := os.ReadFile(env.cfgPath)
+	if !bytes.Equal(after, repeated) {
+		t.Fatal("repeated confirmation changed the saved configuration")
+	}
+	desktopSuccess(t, "reviewer", "off")
+	off := desktopConfigClient(load())
+	if off.AutoModeClassifierModel != "" || len(off.ModelPicker.Models) != 3 || off.ModelPicker.Models[2].Alias != rows[2].Alias {
+		t.Fatal("turning review off must leave the model in place")
+	}
+	desktopSuccess(t, "models", "remove", rows[2].Alias)
+	desktopSuccess(t, "reviewer", "on", "--add-model")
+	restored := desktopConfigClient(load())
+	if restored.DesktopAutoModeClassifierAlias() != rows[2].Alias || len(restored.ModelAliases) != len(desktop.ModelAliases) {
+		t.Fatal("a saved but unlisted alias should be reused")
+	}
+	afterCode, _ := json.Marshal(load().Clients[0])
+	afterSettings, _ := os.ReadFile(env.settings)
+	if !bytes.Equal(settings, afterSettings) || !bytes.Equal(code, afterCode) {
+		t.Fatal("Desktop review changed the Claude Code client")
+	}
+}
+
+func TestClaudeDesktopReviewerReusesOneSavedAlias(t *testing.T) {
+	env := newSubagentTestEnv(t, false)
+	desktopSuccess(t, "setup")
+	if err := config.SetClientModelAliases(env.cfgPath, config.ClaudeDesktopClientName, map[string]string{
+		"claude-baseten-first": config.ClaudeAutoModeReviewerPreset,
+		"claude-baseten-other": config.ClaudeAutoModeReviewerPreset,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	desktopSuccess(t, "reviewer", "on", "--add-model")
+	s, err := readClaudeDesktopStatus(env.cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(s.ModelPicker.Models) != 1 || s.ModelPicker.Models[0].Alias != "claude-baseten-first" ||
+		s.Connection.AutoModeClassifier == nil || s.Connection.AutoModeClassifier.ModelID != gateway.DesktopModelID("claude-baseten-first", config.ClaudeAutoModeReviewerPreset) {
+		t.Fatal("expected the first saved alias to be advertised and used for review")
+	}
+}
+
+func TestClaudeDesktopReviewerRejectedAddLeavesBothSettingsAlone(t *testing.T) {
+	env := newSubagentTestEnv(t, true)
+	desktopSuccess(t, "setup")
+	stubPickerCatalogProjection(t, nil, []claudePickerCatalogModel{{
+		Slug: config.ClaudeAutoModeReviewerPreset, ContextTokens: 199_999,
+	}})
+	before, _ := os.ReadFile(env.cfgPath)
+	rc, output := desktopCommand(t, "reviewer", "on", "--add-model", "--json")
+	after, _ := os.ReadFile(env.cfgPath)
+	if rc != 1 || !strings.Contains(output, claudePickerContextMinimumErrorCode) || !bytes.Equal(before, after) {
+		t.Fatalf("expected a context refusal with no changes: %d %s", rc, output)
+	}
+}
+
+func TestClaudeDesktopReviewerRejectsMissingSelectionCustomPolicyAndStaleEdits(t *testing.T) {
+	env := newSubagentTestEnv(t, false)
+	desktopSuccess(t, "setup")
+	assertRejected := func(code string, args ...string) {
+		t.Helper()
+		before, _ := os.ReadFile(env.cfgPath)
+		rc, body := desktopCommand(t, append(args, "--json")...)
+		var result mutationResult
+		if rc != 1 || json.Unmarshal([]byte(body), &result) != nil || result.Error == nil || result.Error.Code != code {
+			t.Fatalf("wrong rejection: %d %s", rc, body)
+		}
+		if code == "reviewer_model_required" && !strings.Contains(result.Error.Message, "claude-desktop reviewer on --add-model") {
+			t.Fatalf("missing actionable selection instruction: %s", result.Error.Message)
+		}
+		after, _ := os.ReadFile(env.cfgPath)
+		if !bytes.Equal(before, after) {
+			t.Fatal("rejected reviewer command changed config")
+		}
+	}
+	assertRejected("reviewer_model_required", "reviewer", "on")
+	assertRejected("stale_config_hash", "reviewer", "on", "--add-model", "--if-config-hash", "sha256:"+strings.Repeat("0", 64))
+	desktopSuccess(t, "models", "add", config.ClaudeAutoModeReviewerPreset)
+	assertRejected("stale_config_hash", "reviewer", "on", "--if-config-hash", "sha256:"+strings.Repeat("0", 64))
+	desktopSuccess(t, "models", "add", "example/custom-reviewer")
+	if err := config.SetClientAutoModeClassifierModel(env.cfgPath, config.ClaudeDesktopClientName, "example/custom-reviewer"); err != nil {
+		t.Fatal(err)
+	}
+	assertRejected("custom_reviewer_configured", "reviewer", "on")
+	assertRejected("custom_reviewer_configured", "reviewer", "off")
+	assertRejected("custom_reviewer_configured", "reviewer", "on", "--add-model")
+}
+
+func TestClaudeDesktopReviewerRequiresSetupAndRejectsInvalidArguments(t *testing.T) {
+	newSubagentTestEnv(t, true)
+	rc, body := desktopCommand(t, "reviewer", "on", "--json")
+	if rc != 1 || !strings.Contains(body, "desktop_setup_required") {
+		t.Fatalf("reviewer did not require setup: %d %s", rc, body)
+	}
+	for _, args := range [][]string{
+		{"reviewer"}, {"reviewer", "unknown"}, {"reviewer", "on", "extra"},
+		{"reviewer", "off", "--add-model"}, {"reviewer", "on", "--add-model", "--add-model"},
+		{"reviewer", "on", "--add-model", "--dry-run"}, {"models", "add", "example/main", "--add-model"},
+		{"reviewer", "on", "--alias", "claude-baseten-example"}, {"reviewer", "off", "--dry-run"},
+	} {
+		rc, body := desktopCommand(t, args...)
+		if rc != 2 {
+			t.Fatalf("invalid arguments accepted: %q: %d %s", args, rc, body)
+		}
 	}
 }

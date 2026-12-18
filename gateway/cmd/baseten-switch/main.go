@@ -366,6 +366,7 @@ Plain doctor is read-only. --fix cannot be combined with --json.
 `},
 	{"claude", "Manage Claude Code gateway wiring and model routing", `Usage:
   baseten-switch claude on|off|status
+  baseten-switch claude reviewer on|off|status [--json]
   baseten-switch claude picker status|enable [--dry-run --json] [--convert-replacement-mode]|list|add <slug> [--alias <alias>] [--dry-run --json]|remove <alias>|move <alias> --before <alias>|sync [--convert-replacement-mode]|disable
   baseten-switch claude subagents [<model>|on|inherit]
   baseten-switch claude route [<family> <target|default>]
@@ -375,6 +376,11 @@ on sets ANTHROPIC_BASE_URL, CLAUDE_CODE_ATTRIBUTION_HEADER, and
 ENABLE_TOOL_SEARCH in ~/.claude/settings.json, and backs up prior values. off
 restores them exactly when possible, or strips only values proven to have been
 written by Switch after drift. start and stop alias on and off.
+
+reviewer selects the experimental GLM-5.3-Flash reviewer for Claude Code.
+It is off by default. Connect Claude Code and enable routing overrides first.
+Restart Claude Code after a change. Claude can act without requesting review.
+Reviews can send tool inputs and session context to Baseten and add usage.
 
 picker manages the ordered Baseten rows appended to Claude Code's /model
 picker. Claude Code 2.1.243 or later is required. Built-in rows remain owned
@@ -394,6 +400,8 @@ for the final Baseten model.
 	{"claude-desktop", "Configure the independent Claude Desktop gateway", `Usage:
   baseten-switch claude-desktop setup [mutation options]
   baseten-switch claude-desktop status --json
+  baseten-switch claude-desktop reviewer on [--add-model] [mutation options]
+  baseten-switch claude-desktop reviewer off [mutation options]
   baseten-switch claude-desktop models add <slug> [--alias <alias>] [--dry-run --json]
   baseten-switch claude-desktop models remove <alias>
   baseten-switch claude-desktop models move <alias> --before <alias>
@@ -402,6 +410,13 @@ setup creates or enables only the local Desktop listener. It does not start
 services or change Claude Desktop settings. status prints derived setup fields,
 saved models, listener state, Baseten auth state, and recent request evidence.
 Configure Desktop through its gateway setup using these displayed fields.
+
+reviewer selects the experimental GLM-5.3-Flash reviewer for the Code tab.
+It is off by default. Use reviewer on --add-model to also append it to the
+Desktop model list if missing. Turning review off leaves the list intact.
+Apply the updated profile and restart Desktop after each change.
+Claude can act without requesting review.
+Reviews can send tool inputs and session context to Baseten and add usage.
 
 Model changes apply individually. Restart Desktop to refresh its model picker.
 Removed aliases remain recorded, but requests for removed models fail locally.

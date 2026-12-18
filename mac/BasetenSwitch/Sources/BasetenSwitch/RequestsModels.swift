@@ -127,7 +127,7 @@ struct RequestClassification: Decodable, Equatable, Sendable {
 
     var isClaudeAutoPermissionCheck: Bool {
         kind == "claude_auto_permission_check"
-            && routingAction == "native_anthropic"
+            && (routingAction == "native_anthropic" || routingAction == "baseten")
     }
 }
 

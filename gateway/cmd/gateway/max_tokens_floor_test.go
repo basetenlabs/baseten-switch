@@ -11,7 +11,7 @@ import (
 
 // Small explicit limits use the compatibility floor on Desktop requests.
 func TestDesktopMaxTokensFloorReachesBaseten(t *testing.T) {
-	model := desktopModelID("claude-baseten-alpha", "example/Alpha")
+	model := DesktopModelID("claude-baseten-alpha", "example/Alpha")
 	for _, test := range []struct {
 		name     string
 		field    string

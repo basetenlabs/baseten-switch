@@ -210,7 +210,8 @@ type resolvedClientConfig struct {
 	// words fable, opus, sonnet, and haiku; values are "native", a gateway
 	// alias (must exist in model_aliases), or a raw Baseten slug (contains
 	// "/"). Empty map means no pins. See config/schema.md.
-	ModelRoutes map[string]string
+	ModelRoutes             map[string]string
+	AutoModeClassifierModel string
 	// ModelOptions is the immutable, client-scoped provider/model reasoning
 	// policy for this listener generation.
 	ModelOptions    config.ModelOptions
@@ -281,6 +282,7 @@ func (r resolvedClientConfig) hash() string {
 	fmt.Fprintln(h, r.UpstreamShape)
 	fmt.Fprintln(h, r.TTFTTimeout)
 	fmt.Fprintln(h, r.DefaultModel)
+	fmt.Fprintln(h, r.AutoModeClassifierModel)
 	keys := make([]string, 0, len(r.ModelAliases))
 	for k := range r.ModelAliases {
 		keys = append(keys, k)
@@ -1809,7 +1811,7 @@ func (g *Gateway) aliasModelsGet(cl *clientListener, w http.ResponseWriter, r *h
 			if slug, ok := cl.cfg.ModelAliases[alias]; ok {
 				id := alias
 				if cl.cfg.Name == config.ClaudeDesktopClientName {
-					id = desktopModelID(alias, slug)
+					id = DesktopModelID(alias, slug)
 				}
 				aliasEntries = append(aliasEntries, aliasModelEntry(id, slug))
 			}
@@ -2057,9 +2059,10 @@ func (g *Gateway) forwardMessages(cl *clientListener, w http.ResponseWriter, r *
 	}
 	classification := requestclassification.ClassifyClaudeMessages(
 		requestclassification.RequestContext{
-			ClaudeListener: cl.cfg.Name == "claude-code",
-			Method:         r.Method,
-			Path:           r.URL.Path,
+			ClaudeListener: cl.cfg.Name == "claude-code" ||
+				(cl.cfg.Name == config.ClaudeDesktopClientName && cl.cfg.NativeDisabled),
+			Method: r.Method,
+			Path:   r.URL.Path,
 		},
 		body,
 	)
@@ -2722,7 +2725,7 @@ func (g *Gateway) buildAttemptTargetWithSnapshot(
 			body = proxy.RewriteModelInBody(body, profile.CanonicalModel).NewBody
 		}
 	}
-	projectFastProfile := cl.cfg.ProtocolShape == "anthropic" && rt != "anthropic"
+	projectFastProfile := !preserveIngressBody && cl.cfg.ProtocolShape == "anthropic" && rt != "anthropic"
 	if projectFastProfile {
 		body, _, _ = requestprofile.RemoveUnsupportedFastProfile(body, nil)
 	}
@@ -2733,7 +2736,7 @@ func (g *Gateway) buildAttemptTargetWithSnapshot(
 		targetModel = g.upstreamModelFor(rc)
 	}
 	reasoningTelemetry := reasoningTelemetryV1{}
-	if rt == "baseten" {
+	if rt == "baseten" && !preserveIngressBody {
 		var err error
 		body, reasoningTelemetry, err = applyBasetenReasoningPolicy(
 			snapshot,
@@ -2773,7 +2776,7 @@ func (g *Gateway) buildAttemptTargetWithSnapshot(
 	default:
 		res = proxy.RewriteModelInBody(body, "")
 	}
-	if rt == "baseten" {
+	if rt == "baseten" && !preserveIngressBody {
 		res.NewBody = raiseMaxTokensFloor(res.NewBody)
 	}
 	modelForCost := res.UpstreamModel
@@ -2784,7 +2787,7 @@ func (g *Gateway) buildAttemptTargetWithSnapshot(
 	if !ok {
 		return upstreamAttempt{}, errNeedsLogin
 	}
-	if cl.cfg.NativeDisabled {
+	if cl.cfg.NativeDisabled || (rt == "baseten" && preserveIngressBody) {
 		client := *upClient
 		client.CheckRedirect = func(*http.Request, []*http.Request) error {
 			return errors.New("upstream redirects are disabled for this client")
@@ -3149,15 +3152,36 @@ func (g *Gateway) resolveAttemptsWithRequestedReasoning(
 	snapshot := g.pricing.Capture()
 	profile := requestprofile.Inspect(body)
 	if classification != nil && !cl.cfg.NativeDisabled {
-		at, err := g.buildAttemptWithSnapshot(
+		route := "anthropic"
+		classifierModel := ""
+		model := cl.cfg.AutoModeClassifierModel
+		matchesReviewer := model != "" && profile.CanonicalModel == model
+		if matchesReviewer && cl.cfg.globalRoutingOff() {
+			return nil, routingDisabledModelError{model: profile.CanonicalModel}
+		}
+		if !matchesReviewer && cl.cfg.Name == "claude-code" && profile.CanonicalModel == config.ClaudeAutoModeReviewerPreset {
+			return nil, fmt.Errorf("the Baseten Auto mode reviewer is off in Switch; restart Claude Code to reload its reviewer setting")
+		}
+		if matchesReviewer {
+			route = "baseten"
+			classifierModel = model
+			selected := *classification
+			selected.RoutingAction = requestclassification.RoutingActionBaseten
+			classification = &selected
+		}
+		useBasetenClassifier := classifierModel != ""
+		at, err := g.buildAttemptTargetWithSnapshot(
 			snapshot,
 			requested,
 			requestedObserved,
 			cl,
 			r,
 			body,
-			"anthropic",
+			route,
 			kind,
+			classifierModel,
+			useBasetenClassifier,
+			useBasetenClassifier,
 		)
 		if err != nil {
 			return nil, err
@@ -3192,6 +3216,7 @@ func (g *Gateway) resolveAttemptsWithRequestedReasoning(
 		body,
 		kind,
 		plan,
+		classification,
 	)
 	if err != nil {
 		return nil, err
@@ -3244,6 +3269,7 @@ func (g *Gateway) resolveAttemptsLadderWithSnapshot(
 		body,
 		kind,
 		resolveFallbackPlan(cl, body),
+		nil,
 	)
 }
 
@@ -3256,6 +3282,7 @@ func (g *Gateway) resolveAttemptsLadderWithPlan(
 	body []byte,
 	kind string,
 	plan fallbackPlan,
+	classification *requestclassification.Classification,
 ) ([]upstreamAttempt, error) {
 	requested := proxy.RewriteModelInBody(body, "").RequestedModel
 	canonicalRequested := normalizeModelID(requested)
@@ -3268,7 +3295,7 @@ func (g *Gateway) resolveAttemptsLadderWithPlan(
 			if !ok || target == "" {
 				continue
 			}
-			if requested != alias && (cl.cfg.Name != config.ClaudeDesktopClientName || requested != desktopModelID(alias, target)) {
+			if requested != alias && (cl.cfg.Name != config.ClaudeDesktopClientName || requested != DesktopModelID(alias, target)) {
 				continue
 			}
 			if selectedTarget != "" {
@@ -3279,12 +3306,23 @@ func (g *Gateway) resolveAttemptsLadderWithPlan(
 		if selectedTarget == "" {
 			return nil, fmt.Errorf("model %q is not selected for client %q; select a configured gateway model", requested, cl.cfg.Name)
 		}
+		// Desktop can keep using the previous profile until it restarts.
+		// A selected generation model alone never opts it in to review.
+		isReview := classification != nil && cl.cfg.Name == config.ClaudeDesktopClientName
+		if isReview && selectedTarget != cl.cfg.AutoModeClassifierModel {
+			return nil, fmt.Errorf("Auto mode reviewer settings changed; apply the current Switch profile and restart Claude Desktop")
+		}
 		at, err := g.buildAttemptTargetWithSnapshot(
 			snapshot, requestedReasoning, requestedObserved, cl, r,
-			body, "baseten", kind, selectedTarget, true, false,
+			body, "baseten", kind, selectedTarget, true, isReview,
 		)
 		if err != nil {
 			return nil, err
+		}
+		if isReview {
+			review := *classification
+			review.RoutingAction = requestclassification.RoutingActionBaseten
+			at.requestClassification = &review
 		}
 		return []upstreamAttempt{at}, nil
 	}
@@ -4119,7 +4157,7 @@ attemptLoop:
 				requestBytes:   len(res.NewBody),
 			}
 			// A terminal timeout is only a fallback trigger for ordinary
-			// routes. A classified Auto request has one mandatory native
+			// routes. A classified Auto request has one upstream
 			// attempt and never participates in fallback or cooldown state.
 			if at.requestClassification == nil {
 				trigger := fallbackTriggerTTFT
@@ -5005,6 +5043,7 @@ func resolveFromFile(f *config.File) ([]resolvedClientConfig, error) {
 			SubagentModel:           c.SubagentModel,
 			SubagentRouting:         c.SubagentRouting,
 			ModelRoutes:             c.ModelRoutes,
+			AutoModeClassifierModel: c.AutoModeClassifierModel,
 			ModelOptions:            cloneModelOptions(c.ModelOptions),
 			SanitizeHistory:         sanitize,
 			FallbackRoute:           fb,

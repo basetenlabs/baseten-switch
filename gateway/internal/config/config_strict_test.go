@@ -30,3 +30,52 @@ func TestValidateRoutingPolicyRequiresProtocolShape(t *testing.T) {
 		t.Fatalf("ValidateRoutingPolicy() error = %v", err)
 	}
 }
+
+func TestValidateAutoModeClassifierModel(t *testing.T) {
+	routingOn, allowNative := true, false
+	base := Client{
+		Name:                    "claude-code",
+		Enabled:                 true,
+		BindAddr:                "127.0.0.1:8780",
+		ProtocolShape:           "anthropic",
+		DefaultModel:            "example/generation",
+		AutoModeClassifierModel: "example/classifier",
+	}
+	for _, tc := range []struct {
+		name  string
+		edit  func(*Client)
+		valid bool
+	}{
+		{"Claude Code", nil, true},
+		{"Desktop selected model", func(c *Client) {
+			c.Name = ClaudeDesktopClientName
+			c.AllowNative = &allowNative
+			c.ModelAliases = map[string]string{"claude-baseten-review": "example/classifier"}
+			c.ModelPicker = &ModelPicker{Enabled: true, Models: []ModelPickerModel{{Alias: "claude-baseten-review"}}}
+		}, true},
+		{"Desktop missing selected model", func(c *Client) {
+			c.Name = ClaudeDesktopClientName
+			c.AllowNative = &allowNative
+		}, false},
+		{"native model", func(c *Client) { c.AutoModeClassifierModel = "claude-sonnet-example" }, false},
+		{"malformed slug", func(c *Client) { c.AutoModeClassifierModel = "example/classifier[1m]" }, false},
+		{"translated", func(c *Client) { c.UpstreamShape = "openai" }, false},
+		{"independent", func(c *Client) { c.AllowNative = &allowNative }, false},
+		{"other client", func(c *Client) { c.Name = "claude-desktop" }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := base
+			if tc.edit != nil {
+				tc.edit(&client)
+			}
+			err := ValidateRoutingPolicy(&File{Global: Global{RoutingEnabled: &routingOn}, Clients: []Client{client}})
+			if tc.valid {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "auto_mode_classifier_model") {
+				t.Fatalf("error = %v, want classifier config rejection", err)
+			}
+		})
+	}
+}

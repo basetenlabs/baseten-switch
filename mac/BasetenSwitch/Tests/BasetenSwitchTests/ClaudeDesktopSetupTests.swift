@@ -152,6 +152,26 @@ final class ClaudeDesktopSetupTests: XCTestCase {
     }
 
     @MainActor
+    func testDesiredReviewerChangesRequireReconnectWithoutApplicationEffects() throws {
+        let configurationStore = store()
+        _ = try configurationStore.apply(appVersion: "18.35363.2", connection: connection, isClaudeRunning: { false })
+        let app = SetupApplication()
+        let setup = ClaudeDesktopSetup(store: configurationStore, application: app)
+        setup.load(connection: connection)
+        XCTAssertEqual(setup.phase, .configured)
+        let reviewer = try XCTUnwrap(ClaudeDesktopAutoModeReviewer(model: "example/reviewer", modelID: "claude-baseten-model-123"))
+        let enabled = ClaudeDesktopConnectionSettings(baseURL: connection.baseURL, apiKey: connection.apiKey, autoModeReviewer: reviewer)
+        setup.load(connection: enabled)
+        XCTAssertEqual(setup.phase, .ready)
+        _ = try configurationStore.apply(appVersion: "18.35363.2", connection: enabled, isClaudeRunning: { false })
+        setup.load(connection: enabled)
+        XCTAssertEqual(setup.phase, .configured)
+        setup.load(connection: connection)
+        XCTAssertEqual(setup.phase, .ready)
+        XCTAssertTrue(app.events.isEmpty)
+    }
+
+    @MainActor
     func testUnsupportedVersionNeverQuitsOrWrites() async throws {
         let app = SetupApplication()
         app.version = "9.0.0"

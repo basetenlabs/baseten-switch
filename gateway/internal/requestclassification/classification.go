@@ -14,6 +14,7 @@ const (
 	KindClaudeAutoPermissionCheck = "claude_auto_permission_check"
 	DetectorClaudeAutoV1          = "claude_auto_v1"
 	RoutingActionNativeAnthropic  = "native_anthropic"
+	RoutingActionBaseten          = "baseten"
 
 	maxSystemTextBytes = 256 << 10
 )

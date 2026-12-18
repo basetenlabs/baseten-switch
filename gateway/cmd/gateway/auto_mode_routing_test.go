@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/basetenlabs/baseten-switch/gateway/internal/config"
 	"github.com/basetenlabs/baseten-switch/gateway/internal/pricing"
 	"github.com/basetenlabs/baseten-switch/gateway/internal/requestclassification"
 	"github.com/basetenlabs/baseten-switch/gateway/internal/telemetry"
@@ -596,5 +597,125 @@ func assertAutoClassification(
 		classification.Detector != requestclassification.DetectorClaudeAutoV1 ||
 		classification.RoutingAction != requestclassification.RoutingActionNativeAnthropic {
 		t.Fatalf("request_classification = %+v", classification)
+	}
+}
+
+func TestAutoPermissionCheckOptInRoute(t *testing.T) {
+	const model = "example/classifier"
+	const generationModel = "example/generation"
+	const unavailable = 503
+	for _, tc := range []struct {
+		name          string
+		routingOn     bool
+		requestModel  string
+		classified    bool
+		basetenStatus int
+		wantProvider  string
+		wantModel     string
+		wantStatus    int
+	}{
+		{"match", true, model, true, 200, "baseten", model, 200},
+		{"failure is terminal", true, model, true, unavailable, "baseten", model, unavailable},
+		{"other classifier stays native", true, "claude-example", true, 200, "anthropic", "claude-example", 200},
+		{"routing off rejects the saved reviewer", false, model, true, 200, "", "", 400},
+		{"opt-out rejects a stale preset request", true, config.ClaudeAutoModeReviewerPreset, true, 200, "", "", 400},
+		{"routing off still allows a native reviewer", false, "claude-example", true, 200, "anthropic", "claude-example", 200},
+		{"generation uses its usual route", true, "claude-sonnet-example", false, 200, "baseten", generationModel, 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var basetenHits, nativeHits atomic.Int32
+			basetenBody := make(chan []byte, 1)
+			// Keep downstream response bytes stable so errors can be checked as received.
+			unavailableResponse := []byte(`{"type":"error","error":{"type":"overloaded_error","message":"fixture unavailable"}}`)
+			baseten := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b := basetenHits.Add(1)
+				if b == 1 {
+					body, _ := io.ReadAll(r.Body)
+					basetenBody <- body
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.basetenStatus)
+				if tc.basetenStatus == unavailable {
+					_, _ = w.Write(unavailableResponse)
+					return
+				}
+				_, _ = w.Write([]byte(`{"type":"message","role":"assistant","content":[{"type":"text","text":"fixture"}]}`))
+			}))
+			defer baseten.Close()
+			anthropic := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				nativeHits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"type":"message","role":"assistant","content":[{"type":"text","text":"native fixture"}]}`))
+			}))
+			defer anthropic.Close()
+
+			cfg := testConfig(t, baseten.URL, anthropic.URL)
+			rc := resolvedAnthropicBaseten(t)
+			rc.HasGlobalRoutingGate = true
+			rc.GlobalRoutingEnabled = tc.routingOn
+			rc.DefaultModel = generationModel
+			rc.FallbackRoute = "anthropic"
+			rc.AutoModeClassifierModel = model
+			rc.ModelOptions = config.ModelOptions{
+				"baseten": {model: {Reasoning: &config.ReasoningPolicy{Mode: config.ReasoningOn}}},
+			}
+			g, adminL, _ := newGateway(t, cfg, rc)
+			defer adminL.Close()
+			stop := start(t, g)
+			defer stop()
+
+			body := []byte(`{"model":"claude-sonnet-example","messages":[{"role":"user","content":"hello"}]}`)
+			if tc.classified {
+				body = append([]byte(`{"max_tokens":5,"thinking":{"type":"disabled"},`),
+					syntheticAutoPermissionBody(tc.requestModel)[1:]...)
+			}
+			resp, responseBody := postMessagesBody(t, g, body)
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("status = %d, want %d, body = %s", resp.StatusCode, tc.wantStatus, responseBody)
+			}
+			if tc.wantProvider == "" {
+				if basetenHits.Load() != 0 || nativeHits.Load() != 0 {
+					t.Fatal("stale reviewer request reached a provider")
+				}
+				return
+			}
+			if tc.wantStatus == unavailable && !bytes.Equal(responseBody, unavailableResponse) {
+				t.Fatalf("provider error changed: %s", responseBody)
+			}
+
+			rows := waitForRows(t, cfg.TelemetryDir, 1, 2*time.Second)
+			row := rows[0]
+			if row.EffectiveProvider != tc.wantProvider || row.ServedModel != tc.wantModel {
+				t.Fatalf("route = %q / %q, want %q / %q", row.EffectiveProvider, row.ServedModel, tc.wantProvider, tc.wantModel)
+			}
+			if row.Fallback.Attempted {
+				t.Fatal("unexpected provider fallback")
+			}
+			if _, active := g.fallbackDeadline("claude-code"); active {
+				t.Fatal("classifier failure affected the generation cooldown")
+			}
+			if tc.wantProvider == "baseten" {
+				if basetenHits.Load() != 1 || nativeHits.Load() != 0 {
+					t.Fatalf("upstream hits: Baseten %d, Anthropic %d", basetenHits.Load(), nativeHits.Load())
+				}
+				if tc.classified {
+					if got := <-basetenBody; !bytes.Equal(got, body) {
+						t.Fatal("classifier request changed before reaching Baseten")
+					}
+					decision := row.RequestClassification
+					if decision == nil || decision.Kind != requestclassification.KindClaudeAutoPermissionCheck ||
+						decision.RoutingAction != requestclassification.RoutingActionBaseten {
+						t.Fatalf("classification = %+v", decision)
+					}
+				} else if row.RequestClassification != nil {
+					t.Fatal("ordinary generation was classified as a safety check")
+				}
+			} else {
+				if basetenHits.Load() != 0 || nativeHits.Load() != 1 {
+					t.Fatalf("upstream hits: Baseten %d, Anthropic %d", basetenHits.Load(), nativeHits.Load())
+				}
+				assertAutoClassification(t, row.RequestClassification)
+			}
+		})
 	}
 }

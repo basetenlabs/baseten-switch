@@ -135,6 +135,9 @@ final class BasetenSwitchState: ObservableObject {
     @Published private(set) var claudeModelPickerDiagnosticsError: String?
     let claudeDesktopRestart: ClaudeDesktopRestart
     private var desktopModelEditStartedAt: Date?
+    @Published private(set) var claudeCodeReviewerStatus: ClaudeCodeReviewerStatus?
+    @Published private(set) var savingClaudeCodeReviewer = false
+    @Published private(set) var claudeReviewerChangeStartedAt: [String: Date] = [:]
     @Published private(set) var claudeDesktopStatus: ClaudeDesktopStatus?
     @Published private(set) var claudeDesktopStatusError: String?
     @Published private(set) var pendingClaudeDesktop: PendingClaudeDesktopMutation?
@@ -221,6 +224,7 @@ final class BasetenSwitchState: ObservableObject {
             || pendingReasoning != nil
             || pendingClaudeModelPicker != nil
             || pendingClaudeDesktop != nil
+            || savingClaudeCodeReviewer
     }
     var hasFallback: Bool {
         clients.contains { $0.enabled && $0.fallbackActive }
@@ -1957,10 +1961,78 @@ final class BasetenSwitchState: ObservableObject {
         pendingClaudeModelPicker = nil
     }
 
+    // MARK: - Claude Auto mode reviewer
+
+    func refreshClaudeCodeReviewerStatus() async {
+        guard !savingClaudeCodeReviewer else { return }
+        await readClaudeCodeReviewerStatus()
+    }
+
+    private func readClaudeCodeReviewerStatus() async {
+        let result = await executeCLI(["claude", "reviewer", "status", "--json"], timeout: 10)
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        claudeCodeReviewerStatus = result.succeeded
+            ? try? decoder.decode(ClaudeCodeReviewerStatus.self, from: Data(result.standardOutput.utf8))
+            : nil
+    }
+
+    func requestClaudeCodeReviewer(_ enabled: Bool) {
+        guard canMutateClaudeDesktop, let snapshot = routingSnapshot else { return }
+        let operationID = UUID().uuidString.lowercased()
+        savingClaudeCodeReviewer = true
+        claudeReviewerChangeStartedAt["claude-code"] = Date()
+        lastError = nil
+        Task {
+            defer { savingClaudeCodeReviewer = false }
+            let attempt = await executePolicyMutation(
+                mutationArguments(
+                    operationID: operationID, snapshot: snapshot,
+                    command: ["claude", "reviewer", enabled ? "on" : "off"]),
+                operationID: operationID,
+                requestIdentity: PolicyMutationRequestIdentity(
+                    operation: "set_claude_code_reviewer", client: "claude-code",
+                    key: "auto_mode_classifier_model", requestedTarget: enabled ? claudeReviewerPreset : "off"))
+            await refreshAfterMutation()
+            await readClaudeCodeReviewerStatus()
+            let statusMatches = claudeCodeReviewerStatus.map {
+                $0.model == (enabled ? claudeReviewerPreset : "") && !$0.settingsPending
+            } == true
+            let receipt = attempt.receipt
+            let confirmed = attempt.result.succeeded && receipt?.operationID == operationID
+                && receipt?.operation == "set_claude_code_reviewer"
+                && receipt?.client == "claude-code" && receipt?.key == "auto_mode_classifier_model"
+                && receipt?.requestedTarget == (enabled ? claudeReviewerPreset : "off")
+                && receipt?.ok == true && receipt?.applied == true && hashesConfirm(receipt)
+                && statusMatches
+            lastError = confirmed ? nil : mutationFailureMessage(
+                receipt, fallback: "The Claude Code reviewer setting could not be confirmed. Refresh and retry.")
+        }
+    }
+
     // MARK: - Claude Desktop gateway
 
     var canMutateClaudeDesktop: Bool {
         canMutateClaudeModelPicker && !hasAnyConfigMutation
+    }
+
+    var desktopReviewerAdditionToken: RoutingToken? {
+        guard canMutateClaudeDesktop, claudeDesktopStatusError == nil,
+              let desktop = claudeDesktopStatus, desktop.gatewayReady,
+              desktop.autoModeReviewer == nil,
+              desktop.enableReviewer == .addModelAndEnableReviewer else { return nil }
+        return routingSnapshot?.token
+    }
+
+    var desktopReviewerModelIssue: String? {
+        switch liveModelCatalogState {
+        case .idle, .loading: return "Checking GLM-5.3-Flash availability…"
+        case .signedOut(let reason): return liveModelCatalogSignedOutMessage(reason)
+        case .error: return "Switch couldn’t load available models. Refresh to try again."
+        case .ready(let models):
+            return models.contains { $0.slug == claudeReviewerPreset }
+                ? nil : "GLM-5.3-Flash is unavailable for this Baseten account."
+        }
     }
 
     func previewClaudeDesktopAdd(
@@ -1993,6 +2065,14 @@ final class BasetenSwitchState: ObservableObject {
         return outcome
     }
 
+    func confirmDesktopReviewerAddition(for token: RoutingToken) {
+        guard desktopReviewerAdditionToken == token else {
+            lastError = "Claude Desktop settings changed. Refresh and try again."
+            return
+        }
+        requestClaudeDesktop(.addModelAndEnableReviewer)
+    }
+
     func requestClaudeDesktop(_ kind: ClaudeDesktopMutation) {
         guard beginClaudeDesktopMutation(kind) else { return }
         Task { await finishClaudeDesktopMutation(kind) }
@@ -2005,12 +2085,20 @@ final class BasetenSwitchState: ObservableObject {
 
     private func beginClaudeDesktopMutation(_ kind: ClaudeDesktopMutation) -> Bool {
         guard canMutateClaudeDesktop else { return false }
+        if kind == .addModelAndEnableReviewer, let issue = desktopReviewerModelIssue {
+            lastError = issue
+            return false
+        }
         if case .add = kind, !modelCatalogAllowsMutation {
             lastError = "Refresh the Baseten model catalog before adding a model."
             return false
         }
         let operationID = UUID().uuidString.lowercased()
-        desktopModelEditStartedAt = kind == .setup ? nil : Date()
+        switch kind {
+        case .setup, .reviewer: desktopModelEditStartedAt = nil
+        case .add, .move, .remove, .addModelAndEnableReviewer: desktopModelEditStartedAt = Date()
+        }
+        if kind.isReviewerChange { claudeReviewerChangeStartedAt["claude-desktop"] = Date() }
         pendingClaudeDesktop = PendingClaudeDesktopMutation(
             operationID: operationID, kind: kind, phase: .applying)
         claudeDesktopNotice = nil
@@ -2607,6 +2695,14 @@ final class BasetenSwitchState: ObservableObject {
         fallback: String
     ) -> String {
         switch errorCode {
+        case "reviewer_model_required":
+            return "Add GLM-5.3-Flash in Claude Desktop’s model list, then retry."
+        case "custom_reviewer_configured":
+            return "A custom reviewer is configured in the gateway."
+        case "reviewer_settings_conflict":
+            return "Could not synchronize Claude Code’s reviewer settings. Check for settings conflicts and retry."
+        case "reviewer_claude_unavailable":
+            return "Connect Claude Code to Switch and turn on routing overrides to use the reviewer."
         case "mutation_locked":
             return "Another routing change is still in progress. Try again shortly."
         case "unfinished_mutation":

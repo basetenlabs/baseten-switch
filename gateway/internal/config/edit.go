@@ -1023,7 +1023,7 @@ func SetClientScalars(path string, clientName string, set map[string]string) err
 	sort.Strings(keys)
 	for _, k := range keys {
 		v := set[k]
-		if !scalarValueRe.MatchString(v) {
+		if !scalarValueRe.MatchString(v) && !(k == "auto_mode_classifier_model" && v == "") {
 			return fmt.Errorf("invalid value %q for key %q on client %q", v, k, clientName)
 		}
 		// enabled parses into a bool field; any other token would fail
@@ -1075,6 +1075,28 @@ func SetClientScalars(path string, clientName string, set map[string]string) err
 		return fmt.Errorf("%s: no client named %q (edit aborted)", path, clientName)
 	}
 	return writeFileAtomic(path, out, st.Mode().Perm())
+}
+
+// SetClientAutoModeClassifierModel updates one Claude client's standalone reviewer.
+// An empty model returns that client to its default reviewer configuration.
+func SetClientAutoModeClassifierModel(path, clientName, model string) error {
+	file, err := Load(path)
+	if err != nil {
+		return err
+	}
+	client, ok := configClientByName(file, clientName)
+	if !ok {
+		return fmt.Errorf("no client named %q", clientName)
+	}
+	if client.AutoModeClassifierModel == model {
+		return nil
+	}
+	check := *client
+	check.AutoModeClassifierModel = model
+	if err := validateAutoModeClassifier(check); err != nil {
+		return err
+	}
+	return SetClientScalars(path, clientName, map[string]string{"auto_mode_classifier_model": model})
 }
 
 // SetClientMapEntries rewrites the entries of a single map-valued key
@@ -1284,7 +1306,7 @@ func mapFieldValue(c *Client, key string) map[string]string {
 func scalarVerify(c *Client, set map[string]string) error {
 	for k, want := range set {
 		got := scalarFieldValue(c, k)
-		if got == "" {
+		if got == "" && k != "auto_mode_classifier_model" {
 			return fmt.Errorf("edited config has no value for key %q on client %q", k, c.Name)
 		}
 		if got != want {
@@ -1307,6 +1329,8 @@ func scalarFieldValue(c *Client, key string) string {
 		return c.SubagentRouting
 	case "native_fallback_model":
 		return c.NativeFallbackModel
+	case "auto_mode_classifier_model":
+		return c.AutoModeClassifierModel
 	case "enabled":
 		// Bool field rendered back to the written token; never "", so
 		// the missing-value check in scalarVerify cannot false-fire.
@@ -1347,6 +1371,9 @@ func clientScalarEdits(doc *yaml.Node, lines [][]byte, clientName string, set ma
 	var inserts []yamlEdit
 	for _, k := range keys {
 		v := set[k]
+		if k == "auto_mode_classifier_model" && v == "" {
+			v = "\"\""
+		}
 		if _, val := mappingEntry(item, k); val != nil {
 			n, err := scalarTokenLength(lines, val)
 			if err != nil {
