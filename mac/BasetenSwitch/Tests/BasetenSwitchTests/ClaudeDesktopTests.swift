@@ -57,8 +57,10 @@ private func desktopJSON(_ object: [String: Any]) -> String {
 private actor DesktopFixture: CLIRunning, AdminStatusReading, ModelCatalogReading {
     private var configured: Bool
     private var rows: [[String: Any]]
+    private var reviewerEnabled = false
     private var generation = 1
     private var available = true
+    private var catalogUnavailable = false
     private let wrongReceiptClient: Bool
     private let contextPreviewFailure: Bool
     private(set) var requests: [CLIExecutionRequest] = []
@@ -71,6 +73,7 @@ private actor DesktopFixture: CLIRunning, AdminStatusReading, ModelCatalogReadin
     }
 
     func setUnavailable() { available = false }
+    func setCatalogUnavailable(_ unavailable: Bool) { catalogUnavailable = unavailable }
 
     func fetchStatus() async throws -> AdminStatusSnapshot {
         guard available else { throw GatewayClientError.invalidPayload }
@@ -100,12 +103,14 @@ private actor DesktopFixture: CLIRunning, AdminStatusReading, ModelCatalogReadin
     }
 
     func fetchModelCatalog() async throws -> LiveModelCatalogSnapshot {
-        try XCTUnwrap(LiveModelCatalogSnapshot(dict: [
+        if catalogUnavailable { throw GatewayClientError.badResponse(503) }
+        return try XCTUnwrap(LiveModelCatalogSnapshot(dict: [
             "state": "ready",
             "signed_out_reason": "",
             "models": [
                 ["slug": "example/alpha", "display_name": "Alpha"],
                 ["slug": "example/beta", "display_name": "Beta"],
+                ["slug": claudeReviewerPreset, "display_name": "GLM-5.3-Flash"],
             ],
             "fetched_at": "2026-01-01T00:00:00Z",
             "error": "",
@@ -119,10 +124,18 @@ private actor DesktopFixture: CLIRunning, AdminStatusReading, ModelCatalogReadin
         }
         let command = Array(request.arguments.dropFirst(start + 1))
         if command.first == "status" {
-            return result(desktopStatusObject(
+            var object = desktopStatusObject(
                 configured: configured,
                 runtime: available ? (configured ? "ready" : "not_configured") : "unavailable",
-                rows: rows))
+                rows: rows)
+            if reviewerEnabled, var connection = object["connection"] as? [String: Any] {
+                connection["auto_mode"] = true
+                connection["auto_mode_classifier"] = [
+                    "model": claudeReviewerPreset, "model_id": "claude-baseten-model-123",
+                ]
+                object["connection"] = connection
+            }
+            return result(object)
         }
         if request.arguments.contains("--dry-run") {
             if contextPreviewFailure {
@@ -145,6 +158,15 @@ private actor DesktopFixture: CLIRunning, AdminStatusReading, ModelCatalogReadin
         if command.first == "setup" {
             configured = true
             kind = .setup
+        } else if command == ["reviewer", "on", "--add-model"] {
+            var row = desktopRow("flash")
+            row["slug"] = claudeReviewerPreset
+            rows.append(row)
+            reviewerEnabled = true
+            kind = .addModelAndEnableReviewer
+        } else if command == ["reviewer", "on"] || command == ["reviewer", "off"] {
+            reviewerEnabled = command[1] == "on"
+            kind = .reviewer(reviewerEnabled)
         } else {
             guard command.count > 2 else { return result(["ok": false], status: 1) }
             switch command[1] {
@@ -249,6 +271,114 @@ final class ClaudeDesktopTests: XCTestCase {
             invalid["connection"] = connection
             XCTAssertNil(ClaudeDesktopStatus(json: desktopJSON(invalid)))
         }
+    }
+
+    func testAutoModeStatusRequiresMatchingSelectedReviewer() throws {
+        let modelID = "claude-baseten-model-123"
+        let reviewer: [String: Any] = ["model": "example/alpha", "model_id": modelID]
+        var object = desktopStatusObject(rows: [desktopRow("alpha")])
+        var connection = try XCTUnwrap(object["connection"] as? [String: Any])
+        XCTAssertNil(try XCTUnwrap(ClaudeDesktopStatus(json: desktopJSON(object))).autoModeReviewer)
+        connection["auto_mode"] = true
+        object["connection"] = connection
+        XCTAssertNil(ClaudeDesktopStatus(json: desktopJSON(object)))
+        connection["auto_mode_classifier"] = reviewer
+        object["connection"] = connection
+        let status = try XCTUnwrap(ClaudeDesktopStatus(json: desktopJSON(object)))
+        XCTAssertEqual(status.autoModeReviewer?.model, "example/alpha")
+        XCTAssertEqual(status.autoModeReviewer?.modelID, modelID)
+        for invalid in ["claude-baseten-model-", "claude-baseten-model-１２３", "CLAUDE-baseten-model-123", "claude-baseten-model-" + String(repeating: "1", count: 79)] {
+            connection["auto_mode_classifier"] = ["model": "example/alpha", "model_id": invalid]
+            object["connection"] = connection
+            XCTAssertNil(ClaudeDesktopStatus(json: desktopJSON(object)), invalid)
+        }
+        connection["auto_mode_classifier"] = ["model": "example/not-selected", "model_id": modelID]
+        object["connection"] = connection
+        XCTAssertNil(ClaudeDesktopStatus(json: desktopJSON(object)))
+        connection["auto_mode"] = false
+        connection["auto_mode_classifier"] = reviewer
+        object["connection"] = connection
+        XCTAssertNil(ClaudeDesktopStatus(json: desktopJSON(object)))
+    }
+
+    @MainActor
+    func testDesktopReviewerAddsMissingModelOnceAndLeavesItOnDisable() async throws {
+        let fixture = DesktopFixture()
+        let state = makeState(fixture)
+        defer { state.stop() }
+        await state.refresh()
+        state.requestClaudeDesktopStatusRefresh()
+        state.ensureModelCatalogLoaded()
+        await state.waitForClaudeDesktopStatusRefresh()
+        await state.waitForModelCatalogRefresh()
+        let status = try XCTUnwrap(state.claudeDesktopStatus)
+        XCTAssertEqual(status.enableReviewer, .addModelAndEnableReviewer)
+        XCTAssertFalse(status.enableReviewer.isConfirmed(by: status))
+        let token = try XCTUnwrap(state.desktopReviewerAdditionToken)
+        let before = await fixture.requests
+        XCTAssertFalse(before.contains { $0.arguments.contains("reviewer") })
+        state.confirmDesktopReviewerAddition(for: token)
+        XCTAssertEqual(state.pendingClaudeDesktop?.kind, .addModelAndEnableReviewer)
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(3)
+        while state.pendingClaudeDesktop != nil && clock.now < deadline { await Task.yield() }
+        XCTAssertNil(state.pendingClaudeDesktop)
+        XCTAssertNil(state.lastError)
+        XCTAssertEqual(state.claudeDesktopStatus?.autoModeReviewer?.model, claudeReviewerPreset)
+        await state.setClaudeDesktop(.reviewer(false))
+        XCTAssertNil(state.claudeDesktopStatus?.autoModeReviewer)
+        let disabled = try XCTUnwrap(state.claudeDesktopStatus)
+        XCTAssertEqual(disabled.enableReviewer, .reviewer(true))
+        XCTAssertNil(state.desktopReviewerAdditionToken)
+        await state.setClaudeDesktop(disabled.enableReviewer)
+        XCTAssertNil(state.lastError)
+        XCTAssertEqual(state.claudeDesktopStatus?.modelPicker.models.map(\.slug), ["example/alpha", claudeReviewerPreset])
+        let requests = await fixture.requests
+        let edits = requests.filter { $0.arguments.contains("--operation-id") }
+        XCTAssertEqual(edits.count, 3)
+        XCTAssertEqual(edits.filter { $0.arguments.contains("--add-model") }.count, 1)
+        XCTAssertTrue(edits.allSatisfy { $0.arguments.contains("claude-desktop") && $0.arguments.contains("reviewer") })
+        state.confirmDesktopReviewerAddition(for: token)
+        XCTAssertNotNil(state.lastError)
+        XCTAssertNil(state.pendingClaudeDesktop)
+    }
+
+    @MainActor
+    func testDesktopReviewerConfirmationOpensBeforeAvailabilityButRequiresItToSave() async throws {
+        let fixture = DesktopFixture()
+        let state = makeState(fixture)
+        defer { state.stop() }
+        await state.refresh()
+        state.requestClaudeDesktopStatusRefresh()
+        await state.waitForClaudeDesktopStatusRefresh()
+        let token = try XCTUnwrap(state.desktopReviewerAdditionToken)
+        XCTAssertNotNil(state.desktopReviewerModelIssue)
+        await fixture.setCatalogUnavailable(true)
+        state.ensureModelCatalogLoaded()
+        XCTAssertEqual(state.desktopReviewerAdditionToken, token)
+        await state.waitForModelCatalogRefresh()
+        XCTAssertEqual(state.desktopReviewerAdditionToken, token)
+        XCTAssertNotNil(state.desktopReviewerModelIssue)
+        state.confirmDesktopReviewerAddition(for: token)
+        XCTAssertNil(state.pendingClaudeDesktop)
+        XCTAssertEqual(state.lastError, state.desktopReviewerModelIssue)
+        let requests = await fixture.requests
+        XCTAssertFalse(requests.contains { $0.arguments.contains("--operation-id") })
+
+        await fixture.setCatalogUnavailable(false)
+        state.requestModelCatalogRefresh()
+        await state.waitForModelCatalogRefresh()
+        XCTAssertNil(state.desktopReviewerModelIssue)
+        XCTAssertEqual(state.desktopReviewerAdditionToken, token)
+
+        await state.setClaudeDesktop(.add(slug: "example/beta", alias: nil))
+        XCTAssertNil(state.lastError)
+        XCTAssertNotEqual(try XCTUnwrap(state.desktopReviewerAdditionToken), token)
+        state.confirmDesktopReviewerAddition(for: token)
+        XCTAssertNil(state.pendingClaudeDesktop)
+        XCTAssertNotNil(state.lastError)
+        let finalRequests = await fixture.requests
+        XCTAssertFalse(finalRequests.contains { $0.arguments.contains("reviewer") })
     }
 
     func testHistoricalRequestDoesNotEstablishCurrentGatewayOrDesktopMode() throws {

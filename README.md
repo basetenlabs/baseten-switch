@@ -106,6 +106,17 @@ points new sessions at Baseten Switch, enables deferred tool loading, and
 enables Claude Code's attribution block for compatibility with Anthropic's
 Auto mode checks. Restart Claude Code after enabling or disabling the integration.
 
+The experimental GLM-5.3-Flash reviewer is off by default. You can opt in
+separately for Claude Code and the Claude Desktop Code tab. Review requests
+can send tool inputs and session context to Baseten and add inference usage
+and latency. Claude decides which actions to send for review. Some actions,
+including local file edits, can run without a reviewer request.
+
+To opt in, connect Claude Code and turn on Routing Overrides. Open
+**Clients → Claude** and enable **Claude Code** under **Auto mode review**.
+Start a new Claude Code session after turning the reviewer on or off.
+The CLI also supports `baseten-switch claude reviewer on|off|status`.
+
 New installations also append the configured Baseten rows to Claude Code's
 `/model` picker. Claude continues to own and update its native model choices.
 The picker rows use stable aliases from `model_aliases`, so selection and
@@ -149,7 +160,7 @@ baseten-switch claude off
 
 ## Claude Desktop Beta
 
-Open **Clients → Claude Desktop** in Switch. Use **Manage models** to choose the
+Open **Clients → Claude → Claude Desktop** in Switch. Use **Manage models** to choose the
 Baseten models offered to Claude, then choose **Connect Claude Desktop…**. Switch
 prepares the local gateway, validates Claude's configuration, and asks before
 restarting Claude. Save your work, then choose **Restart and connect**. Switch
@@ -158,10 +169,12 @@ and opens Claude. Saved settings and an observed gateway connection are reported
 separately. If Claude has not connected, finish its startup prompts and choose
 **Check again**.
 
-Automatic setup is currently verified for Claude Desktop **2.42304.0**,
-**3.6556.1**, and **3.6556.2**. Other versions use the manual guide. Switch preserves unrelated
-local configurations and refuses automatic changes when Claude has managed
-preferences or unrecognized configuration files.
+Switch supports automatic setup with or without the reviewer on Claude Desktop
+**18.35363.2**, **18.57950.1**, and **19.9903.1**. On **2.42304.0**, **3.6556.1**,
+and **3.6556.2**, automatic setup requires the reviewer to be off. For other
+versions, use the manual guide. Switch preserves unrelated local configurations
+and refuses automatic changes when Claude has managed preferences or
+unrecognized configuration files.
 
 **Set up manually** remains available in the app. Its numbered guide includes
 copy buttons for the local URL, placeholder key, and authentication scheme, plus
@@ -171,8 +184,23 @@ is under **Developer → Configure Third-Party Inference…**, after enabling
 **Help → Troubleshooting → Enable Developer Mode**. Use provider **Gateway**,
 credential kind **Static API key**, the displayed loopback URL, the non-secret
 placeholder `baseten-switch-local`, and **bearer** authentication. Enable model
-discovery with an empty explicit model list; turn Chat on and Auto mode off.
-Choose **Apply Changes**, then **Save & Restart**.
+discovery with an empty explicit model list and turn Chat on. Leave Auto mode off
+unless you use the opt-in below. Choose **Apply Changes**, then **Save & Restart**.
+
+For the experimental Code tab reviewer, open **Clients → Claude** and turn on
+**Claude Desktop · Code tab** under **Auto mode review**. If
+[GLM-5.3-Flash](https://www.baseten.co/library/glm-53-flash/) is missing from
+the Desktop model list, choose **Add and enable** to append it and enable review
+together. **Cancel** leaves both settings unchanged. Turning review off keeps
+the model in the list. Review is off by default and independent of
+Claude Code. Reviews can send tool inputs and session context to Baseten
+and add inference usage and latency.
+
+After turning review on or off, apply the updated profile and restart Claude
+Desktop. You can also import a fresh Switch configuration file manually.
+From the CLI, use `baseten-switch claude-desktop reviewer on --add-model`
+to add the model if needed. If it is already listed, `reviewer on` is enough.
+Use `baseten-switch claude-desktop reviewer off` to disable review.
 
 Each selected model has a stable, opaque discovery ID, with its model name shown
 separately. Removing a model prevents new requests using either its discovery ID
@@ -307,10 +335,23 @@ saved key or selected profile credential is available. A saved key takes
 precedence over a selected OAuth or API-key profile, followed by the explicitly
 enabled environment fallback.
 
-### Why are Claude Code Auto permission checks failing?
+### Why are Auto mode checks failing?
 
-Run `baseten-switch doctor`. If it reports disabled attribution, run
-`baseten-switch doctor --fix`, approve the repair, and restart Claude Code.
+Open **Requests** and look for an Auto check. A successful coding request
+does not mean its permission check succeeded. If you see no check for an
+action, Claude may have handled it locally or Switch may have rejected
+the request before forwarding it. Check the error in Claude as well.
+
+- **Native Claude Code checks** require credentials accepted by Anthropic.
+  Run `baseten-switch doctor`. If it reports disabled attribution, run
+  `baseten-switch doctor --fix`, approve the repair, and restart Claude Code.
+- **Baseten reviewer** checks require a working Baseten connection. Check
+  the client’s toggle under **Clients → Claude**. Start a new Claude Code
+  session or apply the latest Desktop profile and restart Desktop. Switch
+  rejects recognized Desktop checks from an outdated reviewer selection.
+
+If a review fails, check the tool result in Claude before trying again.
+A failed review is not approval to run the action.
 
 ## Upgrade
 
@@ -405,13 +446,11 @@ native-provider requests.
 
 ### Compatibility routing
 
-Switch may route narrowly identified compatibility requests to a harness's
-native provider even when ordinary requests are mapped to Baseten. For example,
-recognized Claude Code Auto permission checks are sent to Anthropic and labeled
-`Auto check` in the Requests view. These checks require credentials accepted
-by Anthropic, and a native failure is returned directly instead of being
-retried through Baseten. Other requests continue to follow the configured
-routing policy.
+By default, Switch sends recognized Claude Code Auto permission checks to
+Anthropic even when Baseten handles coding requests. When you enable the
+Baseten reviewer for a client, Switch sends recognized checks for that reviewer
+to Baseten. Switch returns review errors directly without retrying another
+model or provider. Ordinary requests keep their configured routing policy.
 
 Local telemetry contains request metadata, not prompts, responses,
 credentials, headers, or request bodies. Disable future records by setting

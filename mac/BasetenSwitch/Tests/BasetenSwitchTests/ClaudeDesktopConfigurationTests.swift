@@ -69,6 +69,57 @@ final class ClaudeDesktopConfigurationTests: XCTestCase {
         XCTAssertThrowsError(try ClaudeDesktopConnectionSettings(baseURL: connection.baseURL, apiKey: "synthetic-provider-credential").configurationData())
     }
 
+    func testOptInProfileAndReconnectPolicyRoundTrip() throws {
+        let reviewer = try XCTUnwrap(ClaudeDesktopAutoModeReviewer(model: "example/reviewer", modelID: "claude-baseten-model-123"))
+        let enabled = ClaudeDesktopConnectionSettings(baseURL: connection.baseURL, apiKey: connection.apiKey, autoModeReviewer: reviewer)
+        let settings = try XCTUnwrap(JSONSerialization.jsonObject(with: enabled.configurationData()) as? [String: Any])
+        XCTAssertEqual(settings.count, 8)
+        XCTAssertNil(settings["autoModeEnabled"])
+        XCTAssertEqual(settings["autoModeClassifierModel"] as? String, reviewer.modelID)
+        XCTAssertEqual(settings["inferenceGatewayAutoModeServerChecks"] as? Bool, false)
+        XCTAssertEqual(settings["chatTabEnabled"] as? Bool, true)
+        XCTAssertNil(settings["models"])
+        for oldVersion in ["2.42304.0", "3.6556.1", "3.6556.2"] {
+            XCTAssertThrowsError(try store().validate(appVersion: oldVersion, connection: enabled))
+        }
+        let currentVersion = "19.9903.1"
+        try seed()
+        try store().validate(appVersion: "18.35363.2", connection: enabled)
+        try store().validate(appVersion: "18.57950.1", connection: enabled)
+        for unverifiedVersion in ["18.57950.2", "19.9903.2"] {
+            XCTAssertThrowsError(try store().validate(appVersion: unverifiedVersion, connection: enabled))
+        }
+        let originalDefault = try Data(contentsOf: library.appendingPathComponent("\(defaultID).json"))
+        _ = try store().apply(appVersion: currentVersion, connection: connection, isClaudeRunning: { false })
+        XCTAssertFalse(store().isConfigured(connection: enabled))
+        _ = try store().apply(appVersion: currentVersion, connection: enabled, isClaudeRunning: { false })
+        let id = try XCTUnwrap(read(library.appendingPathComponent("_meta.json"))["appliedId"] as? String)
+        let profile = library.appendingPathComponent("\(id).json")
+        let before = try Data(contentsOf: profile)
+        XCTAssertEqual(before, try enabled.configurationData())
+        XCTAssertTrue(store().isConfigured(connection: enabled))
+        XCTAssertFalse(store().isConfigured(connection: connection))
+        for override in [["autoModeClassifierModel": "claude-baseten-model-999"], ["inferenceGatewayAutoModeServerChecks": true], ["autoModeEnabled": true]] as [[String: Any]] {
+            try write(settings.merging(override) { _, new in new }, to: profile)
+            XCTAssertFalse(store().isConfigured(connection: enabled))
+        }
+        try before.write(to: profile)
+        var calls = 0
+        XCTAssertThrowsError(try store().apply(appVersion: currentVersion, connection: connection, isClaudeRunning: {
+            calls += 1
+            return calls == 5
+        }))
+        XCTAssertEqual(try Data(contentsOf: profile), before)
+        XCTAssertTrue(store().isConfigured(connection: enabled))
+        _ = try store().apply(appVersion: currentVersion, connection: connection, isClaudeRunning: { false })
+        XCTAssertEqual(try Data(contentsOf: profile), try connection.configurationData())
+        XCTAssertTrue(store().isConfigured(connection: connection))
+        XCTAssertFalse(store().isConfigured(connection: enabled))
+        _ = try store().apply(appVersion: currentVersion, connection: enabled, isClaudeRunning: { false })
+        XCTAssertEqual(try Data(contentsOf: profile), before)
+        XCTAssertEqual(try Data(contentsOf: library.appendingPathComponent("\(defaultID).json")), originalDefault)
+    }
+
     func testSetupPreservesOriginalsAndRepeatedSetupUsesSameEntry() throws {
         try seed()
         let metaURL = library.appendingPathComponent("_meta.json")
@@ -129,7 +180,14 @@ final class ClaudeDesktopConfigurationTests: XCTestCase {
             "inferenceGatewayApiKey": "synthetic-local-key",
             "inferenceGatewayAuthScheme": "bearer",
         ]
-        for preferences in [[:], ["chatTabEnabled": false, "autoModeEnabled": true, "extra": "preserved"]] as [[String: Any]] {
+        let reviewer = try XCTUnwrap(ClaudeDesktopAutoModeReviewer(model: "example/reviewer", modelID: "claude-baseten-model-123"))
+        let enabled = ClaudeDesktopConnectionSettings(baseURL: connection.baseURL, apiKey: connection.apiKey, autoModeReviewer: reviewer)
+        let exported = try enabled.configurationData()
+        try exported.write(to: entry)
+        XCTAssertTrue(store().isConfigured(connection: enabled))
+        XCTAssertFalse(store().isConfigured(connection: connection))
+        XCTAssertEqual(try Data(contentsOf: entry), exported)
+        for preferences in [[:], ["autoModeClassifierModel": "custom"], ["chatTabEnabled": false, "autoModeEnabled": true, "extra": "preserved"]] as [[String: Any]] {
             try write(settings.merging(preferences) { _, new in new }, to: entry)
             let before = try [entry, meta, config].map { try Data(contentsOf: $0) }
             XCTAssertTrue(store().isConfigured(connection: connection))

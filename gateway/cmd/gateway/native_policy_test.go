@@ -82,16 +82,19 @@ func TestNoNativeInferenceNeverEscapesToNative(t *testing.T) {
 		edit               func(*Gateway, *clientListener)
 		behavior           string
 	}{
+		{name: "ordinary generation on reviewer model after opt-out", body: alpha, status: 200, wantStatus: 200, wantModel: config.ClaudeAutoModeReviewerPreset, edit: func(_ *Gateway, cl *clientListener) {
+			cl.cfg.ModelAliases["claude-baseten-alpha"] = config.ClaudeAutoModeReviewerPreset
+		}},
 		{name: "exact alpha", body: alpha, status: 200, wantStatus: 200, wantModel: "example/Alpha"},
 		{name: "exact beta", body: strings.ReplaceAll(alpha, "alpha", "beta"), status: 200, wantStatus: 200, wantModel: "example/Beta"},
-		{name: "opaque alpha", body: strings.ReplaceAll(alpha, "claude-baseten-alpha", desktopModelID("claude-baseten-alpha", "example/Alpha")), status: 200, wantStatus: 200, wantModel: "example/Alpha"},
-		{name: "opaque beta", body: strings.ReplaceAll(alpha, "claude-baseten-alpha", desktopModelID("claude-baseten-beta", "example/Beta")), status: 200, wantStatus: 200, wantModel: "example/Beta"},
-		{name: "removed opaque ID", body: strings.ReplaceAll(alpha, "claude-baseten-alpha", desktopModelID("claude-baseten-removed", "example/Removed")), wantStatus: 400},
-		{name: "changed target invalidates opaque ID", body: strings.ReplaceAll(alpha, "claude-baseten-alpha", desktopModelID("claude-baseten-alpha", "example/Other")), wantStatus: 400},
-		{name: "other client rejects opaque ID", body: strings.ReplaceAll(alpha, "claude-baseten-alpha", desktopModelID("claude-baseten-alpha", "example/Alpha")), wantStatus: 400, edit: func(_ *Gateway, cl *clientListener) { cl.cfg.Name = "another-client" }},
-		{name: "opaque rate limit stays terminal", body: strings.ReplaceAll(alpha, "claude-baseten-alpha", desktopModelID("claude-baseten-alpha", "example/Alpha")), status: 429, wantStatus: 429, wantModel: "example/Alpha"},
-		{name: "ambiguous legacy identity is rejected", body: strings.ReplaceAll(alpha, "claude-baseten-alpha", desktopModelID("claude-baseten-alpha", "example/Alpha")), wantStatus: 400, edit: func(_ *Gateway, cl *clientListener) {
-			id := desktopModelID("claude-baseten-alpha", "example/Alpha")
+		{name: "opaque alpha", body: strings.ReplaceAll(alpha, "claude-baseten-alpha", DesktopModelID("claude-baseten-alpha", "example/Alpha")), status: 200, wantStatus: 200, wantModel: "example/Alpha"},
+		{name: "opaque beta", body: strings.ReplaceAll(alpha, "claude-baseten-alpha", DesktopModelID("claude-baseten-beta", "example/Beta")), status: 200, wantStatus: 200, wantModel: "example/Beta"},
+		{name: "removed opaque ID", body: strings.ReplaceAll(alpha, "claude-baseten-alpha", DesktopModelID("claude-baseten-removed", "example/Removed")), wantStatus: 400},
+		{name: "changed target invalidates opaque ID", body: strings.ReplaceAll(alpha, "claude-baseten-alpha", DesktopModelID("claude-baseten-alpha", "example/Other")), wantStatus: 400},
+		{name: "other client rejects opaque ID", body: strings.ReplaceAll(alpha, "claude-baseten-alpha", DesktopModelID("claude-baseten-alpha", "example/Alpha")), wantStatus: 400, edit: func(_ *Gateway, cl *clientListener) { cl.cfg.Name = "another-client" }},
+		{name: "opaque rate limit stays terminal", body: strings.ReplaceAll(alpha, "claude-baseten-alpha", DesktopModelID("claude-baseten-alpha", "example/Alpha")), status: 429, wantStatus: 429, wantModel: "example/Alpha"},
+		{name: "ambiguous legacy identity is rejected", body: strings.ReplaceAll(alpha, "claude-baseten-alpha", DesktopModelID("claude-baseten-alpha", "example/Alpha")), wantStatus: 400, edit: func(_ *Gateway, cl *clientListener) {
+			id := DesktopModelID("claude-baseten-alpha", "example/Alpha")
 			cl.cfg.ModelAliases[id] = "example/Beta"
 			cl.cfg.SelectedModelAliases = append(cl.cfg.SelectedModelAliases, id)
 		}},
@@ -207,8 +210,8 @@ func TestNoNativeDiscoveryIsLocalSelectedAndOrdered(t *testing.T) {
 	g.cfg.BasetenKey = ""
 	g.cfg.APIKeyFallback = false
 	cl.cfg.Route = "anthropic"
-	alphaID := desktopModelID("claude-baseten-alpha", "example/Alpha")
-	betaID := desktopModelID("claude-baseten-beta", "example/Beta")
+	alphaID := DesktopModelID("claude-baseten-alpha", "example/Alpha")
+	betaID := DesktopModelID("claude-baseten-beta", "example/Beta")
 	for _, test := range []struct {
 		query string
 		ids   []string
@@ -308,5 +311,75 @@ func TestNoNativeSelectedAliasUsesTranslatedBasetenEndpoint(t *testing.T) {
 	g.handleClient(cl, w, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"claude-baseten-alpha","messages":[{"role":"user","content":"synthetic"}],"max_tokens":8}`)))
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"text":"translated result"`) || nativeHits.Load() != 0 {
 		t.Fatalf("status=%d native=%d body=%s", w.Code, nativeHits.Load(), w.Body.String())
+	}
+}
+
+func TestDesktopAutoReviewRequiresCurrentOptIn(t *testing.T) {
+	const alias = "claude-baseten-alpha"
+	const model = config.ClaudeAutoModeReviewerPreset
+	reviewerID := DesktopModelID(alias, model)
+	for _, tc := range []struct {
+		name       string
+		configured string
+		requestID  string
+		wantStatus int
+	}{
+		{"reviewer ID preserves review options", model, reviewerID, 503},
+		{"reviewer alias preserves review options", model, alias, 503},
+		{"old profile after opt-out", "", reviewerID, 400},
+		{"old alias after opt-out", "", alias, 400},
+		{"profile with previous selection", "example/Beta", reviewerID, 400},
+		{"unselected model", model, "claude-baseten-removed", 400},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var nativeHits, basetenHits atomic.Int32
+			native := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				nativeHits.Add(1)
+				w.WriteHeader(500)
+			}))
+			defer native.Close()
+			const failure = `{"type":"error","error":{"type":"overloaded_error","message":"review unavailable"}}`
+			body := append([]byte(`{"max_tokens":5,"thinking":{"type":"disabled"},`), syntheticAutoPermissionBody(tc.requestID)[1:]...)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				basetenHits.Add(1)
+				var got, want map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+					t.Error(err)
+				}
+				if err := json.Unmarshal(body, &want); err != nil {
+					t.Error(err)
+				}
+				want["model"] = model
+				if !reflect.DeepEqual(got, want) {
+					t.Errorf("review request changed beyond the required model translation: max_tokens=%v, thinking=%v", got["max_tokens"], got["thinking"])
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(503)
+				_, _ = io.WriteString(w, failure)
+			}))
+			defer upstream.Close()
+			g, cl := noNativeTestGateway(t, upstream.URL, native.URL)
+			cl.cfg.ModelAliases[alias] = model
+			cl.cfg.AutoModeClassifierModel = tc.configured
+			if tc.configured == model && tc.requestID == reviewerID {
+				cl.cfg.ModelOptions = config.ModelOptions{
+					"baseten": {model: {Reasoning: &config.ReasoningPolicy{Mode: config.ReasoningOn}}},
+				}
+			}
+			req := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body))
+			req.Header.Set("Authorization", "Bearer baseten-switch-local")
+			w := httptest.NewRecorder()
+			g.handleClient(cl, w, req)
+			if w.Code != tc.wantStatus || nativeHits.Load() != 0 {
+				t.Fatalf("status=%d, want %d, native hits=%d, body=%s", w.Code, tc.wantStatus, nativeHits.Load(), w.Body.String())
+			}
+			if tc.wantStatus == 400 {
+				if basetenHits.Load() != 0 {
+					t.Fatal("stale or unselected reviewer reached Baseten")
+				}
+			} else if basetenHits.Load() != 1 || w.Body.String() != failure {
+				t.Fatal("a review error must reach Desktop from one attempt")
+			}
+		})
 	}
 }

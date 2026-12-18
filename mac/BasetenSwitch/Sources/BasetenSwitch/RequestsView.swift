@@ -415,6 +415,9 @@ func requestTypeLabel(_ item: RequestItem) -> String? {
 
 func requestTypeDescription(_ item: RequestItem) -> String? {
     guard requestTypeLabel(item) != nil else { return nil }
+    if item.requestClassification?.routingAction == "baseten" {
+        return "Switch routed this Auto mode review to Baseten. Check Claude for the tool decision."
+    }
     if item.status == 401 {
         return "Switch identified this as a Claude Code Auto permission check "
             + "and routed it to Anthropic. Anthropic rejected the request "

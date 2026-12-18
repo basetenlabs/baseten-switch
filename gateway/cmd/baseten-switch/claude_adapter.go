@@ -89,12 +89,13 @@ var (
 		claudeAttributionEnvKey,
 		claudeToolSearchEnvKey,
 		claudeSubagentEnvKey,
+		claudeReviewerEnvKey,
 	}
 )
 
 func cmdClaude(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: baseten-switch claude on|off|status|picker <status|enable|list|add|remove|move|sync|disable>|subagents [<model>|on|inherit]|route [<family> <target|default>]|reasoning baseten <model> on|off|follow-harness|effort <value>|default  (start/stop are aliases for on/off)")
+		fmt.Fprintln(os.Stderr, "usage: baseten-switch claude on|off|status|reviewer on|off|status|picker <status|enable|list|add|remove|move|sync|disable>|subagents [<model>|on|inherit]|route [<family> <target|default>]|reasoning baseten <model> on|off|follow-harness|effort <value>|default  (start/stop are aliases for on/off)")
 		return 2
 	}
 	if replayed, rc := preflightClaudeTerminalReplay(args); replayed {
@@ -142,6 +143,8 @@ func cmdClaude(args []string) int {
 		return a.off()
 	case "status":
 		return a.status(os.Stdout)
+	case "reviewer":
+		return a.reviewer(args[1:], os.Stdout)
 	case "picker":
 		return a.picker(args[1:], os.Stdout)
 	case "subagents":

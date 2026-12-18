@@ -241,9 +241,10 @@ func validTerminalOperationShape(record mutationTerminalRecord) bool {
 		return validMutationSurface(record.Operation, record.Surface) && record.Client == "" && validConfigHash(record.KeyHash) && validConfigHash(record.RequestedTargetHash)
 	case "set_native_fallback_model":
 		return validMutationSurface(record.Operation, record.Surface) && !record.Requested && record.Client != "" && validConfigHash(record.KeyHash) && validConfigHash(record.RequestedTargetHash)
-	case "set_claude_route", "set_claude_subagents",
+	case "set_claude_route", "set_claude_subagents", "set_claude_code_reviewer",
 		"add_claude_picker_model", "remove_claude_picker_model", "move_claude_picker_model",
-		"add_claude_desktop_model", "remove_claude_desktop_model", "move_claude_desktop_model":
+		"add_claude_desktop_model", "remove_claude_desktop_model", "move_claude_desktop_model",
+		"set_claude_desktop_reviewer", "enable_claude_desktop_reviewer_with_model":
 		return validMutationSurface(record.Operation, record.Surface) && !record.Requested && record.Client != "" && validConfigHash(record.KeyHash) && validConfigHash(record.RequestedTargetHash)
 	case "enable_claude_picker", "disable_claude_picker", "setup_claude_desktop":
 		return validMutationSurface(record.Operation, record.Surface) && !record.Requested && record.Client != "" && validConfigHash(record.KeyHash) && record.RequestedTargetHash == ""
@@ -263,13 +264,14 @@ func validMutationSurface(operation, surface string) bool {
 		return surface == mutationSurfaceSwitch
 	case "set_fallback_policy", "set_native_fallback_model":
 		return surface == mutationSurfaceConfig
-	case "set_claude_route", "set_claude_subagents",
+	case "set_claude_route", "set_claude_subagents", "set_claude_code_reviewer",
 		"enable_claude_picker", "disable_claude_picker",
 		"add_claude_picker_model", "remove_claude_picker_model", "move_claude_picker_model":
 		return surface == mutationSurfaceClaude
 	case "set_codex_route":
 		return surface == mutationSurfaceCodex
-	case "setup_claude_desktop", "add_claude_desktop_model", "remove_claude_desktop_model", "move_claude_desktop_model":
+	case "setup_claude_desktop", "add_claude_desktop_model", "remove_claude_desktop_model", "move_claude_desktop_model",
+		"set_claude_desktop_reviewer", "enable_claude_desktop_reviewer_with_model":
 		return surface == mutationSurfaceClaudeDesktop
 	case "set_model_reasoning":
 		return surface == mutationSurfaceClaude || surface == mutationSurfaceCodex
@@ -834,6 +836,14 @@ func reviewedMutationMessage(code string) string {
 		return "the reasoning policy could not be validated against the running router"
 	case claudePickerContextMinimumErrorCode:
 		return "the selected Baseten model has a known context window below Claude's 200000-token model picker minimum; choose a model with at least 200000 tokens"
+	case "reviewer_model_required":
+		return "run baseten-switch claude-desktop reviewer on --add-model to add GLM-5.3-Flash and enable review"
+	case "custom_reviewer_configured":
+		return "a custom Auto mode reviewer is configured; edit its gateway setting to change it"
+	case "reviewer_settings_conflict":
+		return "could not synchronize Claude Code's reviewer settings; check for settings conflicts and retry"
+	case "reviewer_claude_unavailable":
+		return "connect Claude Code to Switch and turn on routing overrides to use the Baseten reviewer"
 	case "fingerprint_failed":
 		return "the routing request could not be identified safely"
 	case "cleanup_predicate_changed":

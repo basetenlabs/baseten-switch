@@ -11,12 +11,35 @@ enum RouterWindowDestination: Hashable {
     case overview
     case traffic
     case requests
+    case claude
     case client(String)
 }
 
 @MainActor
 final class RouterWindowNavigation: ObservableObject {
     @Published var selection: RouterWindowDestination?
+    private var connectDesktopOnEntry = false
+    private var claudeReviewerEntry: String?
+
+    func openClaudeReview(for clientName: String) {
+        claudeReviewerEntry = clientName
+        selection = .claude
+    }
+
+    func takeClaudeReviewerEntry() -> String? {
+        defer { claudeReviewerEntry = nil }
+        return claudeReviewerEntry
+    }
+
+    func openDesktopSetup() {
+        connectDesktopOnEntry = true
+        selection = .client("claude-desktop")
+    }
+
+    func takeDesktopSetupRequest() -> Bool {
+        defer { connectDesktopOnEntry = false }
+        return connectDesktopOnEntry
+    }
 
     func prepareForShow(clientName: String?) {
         if let clientName {
@@ -235,6 +258,11 @@ final class RouterWindowController: NSObject, NSWindowDelegate, NSToolbarDelegat
             trafficStore.requestRefresh()
         } else if toolbarRefreshesRequests(selection: navigation.selection) {
             requestsStore.refresh()
+        } else if navigation.selection == .claude {
+            state.requestInteractiveRefresh(includeStats: false)
+            state.requestClaudeDesktopStatusRefresh()
+            Task { await state.refreshClaudeCodeReviewerStatus() }
+            requestsStore.refresh()
         } else if toolbarRefreshesModelCatalog(
             selection: navigation.selection
         ) {
@@ -259,7 +287,7 @@ final class RouterWindowController: NSObject, NSWindowDelegate, NSToolbarDelegat
             doorStore.stop()
             requestsStore.stop()
             trafficStore.start()
-        } else if selection == .requests {
+        } else if selection == .requests || selection == .claude {
             doorStore.stop()
             trafficStore.stop()
             requestsStore.start()
@@ -582,6 +610,7 @@ private struct RouterConfigurationView: View {
     let variant: AppVariant
     let isPreview: Bool
     let openUpdates: () -> Void
+    @State private var claudeExpanded = true
 
     var body: some View {
         NavigationSplitView {
@@ -599,15 +628,17 @@ private struct RouterConfigurationView: View {
                     .accessibilityIdentifier("sidebar-requests")
 
                 Section("Clients") {
-                    ForEach(discoverableClientNames(state.clients), id: \.self) { name in
-                        Label {
-                            Text(clientDisplayName(name))
-                        } icon: {
-                            ClientBrandMark(clientName: name)
+                    claudeSidebarRow
+                    if claudeExpanded {
+                        if state.clients.contains(where: { $0.name == "claude-code" }) {
+                            sidebarClient("claude-code", nestedUnderClaude: true)
                         }
-                            .tag(RouterWindowDestination.client(name))
-                            .accessibilityIdentifier(
-                                "sidebar-client-\(name)")
+                        sidebarClient("claude-desktop", nestedUnderClaude: true)
+                    }
+                    ForEach(discoverableClientNames(state.clients).filter {
+                        $0 != "claude-code" && $0 != "claude-desktop"
+                    }, id: \.self) { name in
+                        sidebarClient(name)
                     }
                 }
             }
@@ -634,6 +665,9 @@ private struct RouterConfigurationView: View {
             reconcileSelection(with: names)
         }
         .onChange(of: navigation.selection) { selection in
+            if selection == .client("claude-code") || selection == .client("claude-desktop") {
+                claudeExpanded = true
+            }
             updateVisibleStore(for: selection)
         }
         .onDisappear {
@@ -643,6 +677,53 @@ private struct RouterConfigurationView: View {
         }
     }
 
+    private var claudeSidebarRow: some View {
+        HStack {
+            Label {
+                Text("Claude")
+            } icon: {
+                ClaudeBrandShape()
+                    .fill(.foreground)
+                    .frame(width: 16, height: 16)
+                    .accessibilityHidden(true)
+            }
+            .accessibilityIdentifier("sidebar-claude")
+
+            Spacer(minLength: 4)
+
+            Button {
+                claudeExpanded.toggle()
+            } label: {
+                Image(systemName: claudeExpanded ? "chevron.down" : "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel(claudeExpanded ? "Collapse Claude clients" : "Expand Claude clients")
+            .accessibilityIdentifier("sidebar-claude-disclosure")
+        }
+        .contentShape(Rectangle())
+        .tag(RouterWindowDestination.claude)
+    }
+
+    private func sidebarClient(_ name: String, nestedUnderClaude: Bool = false) -> some View {
+        Label {
+            Text(clientDisplayName(name))
+        } icon: {
+            if nestedUnderClaude {
+                Image(systemName: clientIconName(name))
+                    .frame(width: 16)
+                    .accessibilityHidden(true)
+            } else {
+                ClientBrandMark(clientName: name)
+            }
+        }
+        .padding(.leading, nestedUnderClaude ? 12 : 0)
+        .tag(RouterWindowDestination.client(name))
+        .accessibilityIdentifier("sidebar-client-\(name)")
+    }
+
     @ViewBuilder
     private var detail: some View {
         switch navigation.selection {
@@ -650,17 +731,26 @@ private struct RouterConfigurationView: View {
             TrafficView(store: trafficStore)
         case .requests:
             RequestsView(store: requestsStore)
+        case .claude:
+            ClaudeSettingsView(
+                state: state, requests: requestsStore, isPreview: isPreview,
+                openDesktopSetup: navigation.openDesktopSetup,
+                viewRequests: { navigation.selection = .requests },
+                takeReviewerEntry: navigation.takeClaudeReviewerEntry)
         case .client(let name):
             if name == "claude-desktop" {
                 ClaudeDesktopView(
                     state: state,
                     isPreview: isPreview,
-                    viewRequests: { navigation.selection = .requests })
+                    viewRequests: { navigation.selection = .requests },
+                    openAutoModeReview: { navigation.openClaudeReview(for: name) },
+                    takeSetupRequest: navigation.takeDesktopSetupRequest)
             } else if let client = state.clients.first(where: { $0.name == name }) {
                 ClientRoutingView(
                     state: state,
                     client: client,
-                    isPreview: isPreview)
+                    isPreview: isPreview,
+                    openAutoModeReview: { navigation.openClaudeReview(for: name) })
             } else {
                 Text("This routing client is no longer available.")
                     .foregroundStyle(.secondary)
@@ -688,7 +778,7 @@ private struct RouterConfigurationView: View {
             doorStore.stop()
             requestsStore.stop()
             trafficStore.start()
-        } else if selection == .requests {
+        } else if selection == .requests || selection == .claude {
             doorStore.stop()
             trafficStore.stop()
             requestsStore.start()
@@ -1125,11 +1215,16 @@ private struct ClientRoutingView: View {
     @ObservedObject var state: BasetenSwitchState
     let client: ClientStatus
     let isPreview: Bool
+    let openAutoModeReview: () -> Void
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 header
+                if client.name == "claude-code" {
+                    Button("Open Auto mode review", action: openAutoModeReview)
+                        .buttonStyle(.link)
+                }
                 if let command = presentation.activationCommand {
                     disabledClientCallout(command: command)
                 } else {

@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
 
 	"gopkg.in/yaml.v3"
 )
@@ -145,6 +146,8 @@ type Client struct {
 	// gateway alias (must exist in model_aliases), or a raw Baseten slug
 	// (contains "/"). See config/schema.md.
 	ModelRoutes map[string]string `yaml:"model_routes,omitempty" json:"model_routes,omitempty"`
+	// AutoModeClassifierModel selects a standalone reviewer for Claude Code or Claude Desktop.
+	AutoModeClassifierModel string `yaml:"auto_mode_classifier_model,omitempty" json:"auto_mode_classifier_model,omitempty"`
 	// ModelOptions contains client-scoped provider/model behavior.
 	ModelOptions ModelOptions `yaml:"model_options,omitempty" json:"model_options,omitempty"`
 	// SanitizeHistory enables history repair for anthropic-shape upstreams
@@ -474,6 +477,9 @@ func ValidateRoutingPolicy(f *File) error {
 		if err := validateNativePolicy(f, c); err != nil {
 			return err
 		}
+		if err := validateAutoModeClassifier(c); err != nil {
+			return err
+		}
 		if err := validateModelPicker(c); err != nil {
 			return err
 		}
@@ -503,6 +509,44 @@ func ValidateRoutingPolicy(f *File) error {
 		}
 	}
 	return nil
+}
+
+const ClaudeAutoModeReviewerPreset = "zai-org/GLM-5.3-Flash"
+
+func validateAutoModeClassifier(c Client) error {
+	model := c.AutoModeClassifierModel
+	if model == "" {
+		return nil
+	}
+	desktop := c.Name == ClaudeDesktopClientName && !IsNativeAllowed(c)
+	code := c.Name == "claude-code" && IsNativeAllowed(c)
+	if (!desktop && !code) || c.ProtocolShape != "anthropic" || (c.UpstreamShape != "" && c.UpstreamShape != "anthropic") {
+		return fmt.Errorf("client %q: auto_mode_classifier_model requires a Claude Code or independent Claude Desktop Anthropic Messages listener", c.Name)
+	}
+	namespace, name, ok := strings.Cut(model, "/")
+	if !ok || namespace == "" || name == "" || strings.ContainsAny(name, "/[]") ||
+		strings.ContainsAny(namespace, "[]") || strings.IndexFunc(model, unicode.IsSpace) >= 0 {
+		return fmt.Errorf("client %q: auto_mode_classifier_model requires a full Baseten model slug", c.Name)
+	}
+	if desktop && c.DesktopAutoModeClassifierAlias() == "" {
+		return fmt.Errorf("client %q: auto_mode_classifier_model must match a selected Desktop model; clear the setting before removing the last matching model", c.Name)
+	}
+	return nil
+}
+
+// DesktopAutoModeClassifierAlias returns the selected alias used as the Desktop reviewer.
+// The choice is stable across picker reordering when several aliases share the slug.
+func (c Client) DesktopAutoModeClassifierAlias() string {
+	if c.AutoModeClassifierModel == "" || c.ModelPicker == nil || !c.ModelPicker.Enabled {
+		return ""
+	}
+	var alias string
+	for _, row := range c.ModelPicker.Models {
+		if c.ModelAliases[row.Alias] == c.AutoModeClassifierModel && (alias == "" || row.Alias < alias) {
+			alias = row.Alias
+		}
+	}
+	return alias
 }
 
 // IsNativeAllowed preserves native routing for clients that omit the policy.

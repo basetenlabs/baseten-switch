@@ -7,6 +7,7 @@ struct ClaudeDesktopStatus: Equatable, Sendable {
     let configured: Bool
     let enabled: Bool
     let baseURL: String
+    let autoModeReviewer: ClaudeDesktopAutoModeReviewer?
     let modelPicker: ClaudeModelPickerStatus
     let runtimeState: String
     let currentlyBound: Bool
@@ -37,7 +38,7 @@ struct ClaudeDesktopStatus: Equatable, Sendable {
             connection["api_key"] as? String == Self.placeholderKey,
             connection["auth_scheme"] as? String == "bearer",
             connection["model_discovery"] as? Bool == true,
-            connection["auto_mode"] as? Bool == false,
+            let autoMode = connection["auto_mode"] as? Bool,
             let picker = dict["model_picker"] as? [String: Any],
             let modelPicker = ClaudeModelPickerStatus(dict: picker),
             let runtime = dict["runtime"] as? [String: Any],
@@ -51,6 +52,18 @@ struct ClaudeDesktopStatus: Equatable, Sendable {
             evidence["scope"] as? String == "recent_500_requests"
         else {
             return nil
+        }
+        if autoMode {
+            guard let reviewer = connection["auto_mode_classifier"] as? [String: Any],
+                  let model = reviewer["model"] as? String,
+                  let modelID = reviewer["model_id"] as? String,
+                  let parsed = ClaudeDesktopAutoModeReviewer(model: model, modelID: modelID),
+                  modelPicker.models.contains(where: { $0.slug == model })
+            else { return nil }
+            autoModeReviewer = parsed
+        } else {
+            guard connection["auto_mode_classifier"] == nil else { return nil }
+            autoModeReviewer = nil
         }
         modelListRevision = dict["model_list_revision"] as? String
         modelDiscovery = (dict["model_discovery"] as? [String: Any])
@@ -66,6 +79,16 @@ struct ClaudeDesktopStatus: Equatable, Sendable {
         self.requestEvidenceState = requestEvidenceState
         lastRequest = (evidence["last_request"] as? [String: Any])
             .flatMap(ClaudeDesktopRequest.init)
+    }
+
+    var connectionSettings: ClaudeDesktopConnectionSettings {
+        ClaudeDesktopConnectionSettings(
+            baseURL: baseURL, apiKey: Self.placeholderKey, autoModeReviewer: autoModeReviewer)
+    }
+
+    var enableReviewer: ClaudeDesktopMutation {
+        modelPicker.models.contains { $0.slug == claudeReviewerPreset }
+            ? .reviewer(true) : .addModelAndEnableReviewer
     }
 
     var gatewayReady: Bool {
@@ -116,6 +139,8 @@ struct ClaudeDesktopRequest: Equatable, Sendable {
 
 enum ClaudeDesktopMutation: Equatable, Sendable {
     case setup
+    case reviewer(Bool)
+    case addModelAndEnableReviewer
     case add(slug: String, alias: String?)
     case remove(alias: String)
     case move(alias: String, before: String)
@@ -123,6 +148,8 @@ enum ClaudeDesktopMutation: Equatable, Sendable {
     var command: [String] {
         switch self {
         case .setup: return ["claude-desktop", "setup"]
+        case .reviewer(let enabled): return ["claude-desktop", "reviewer", enabled ? "on" : "off"]
+        case .addModelAndEnableReviewer: return ["claude-desktop", "reviewer", "on", "--add-model"]
         case .add(let slug, let alias):
             return ["claude-desktop", "models", "add", slug]
                 + (alias.map { ["--alias", $0] } ?? [])
@@ -136,6 +163,8 @@ enum ClaudeDesktopMutation: Equatable, Sendable {
     var operation: String {
         switch self {
         case .setup: return "setup_claude_desktop"
+        case .reviewer: return "set_claude_desktop_reviewer"
+        case .addModelAndEnableReviewer: return "enable_claude_desktop_reviewer_with_model"
         case .add: return "add_claude_desktop_model"
         case .remove: return "remove_claude_desktop_model"
         case .move: return "move_claude_desktop_model"
@@ -143,12 +172,25 @@ enum ClaudeDesktopMutation: Equatable, Sendable {
     }
 
     var key: String {
-        self == .setup ? "connection" : "model_picker"
+        switch self {
+        case .setup: return "connection"
+        case .reviewer, .addModelAndEnableReviewer: return "auto_mode_classifier_model"
+        default: return "model_picker"
+        }
+    }
+
+    var isReviewerChange: Bool {
+        switch self {
+        case .reviewer, .addModelAndEnableReviewer: return true
+        default: return false
+        }
     }
 
     var requestedTarget: String {
         switch self {
         case .setup: return ""
+        case .reviewer(let enabled): return enabled ? claudeReviewerPreset : "off"
+        case .addModelAndEnableReviewer: return claudeReviewerPreset
         case .add(let slug, let alias):
             return alias.map { "\(slug) via \($0)" } ?? slug
         case .remove(let alias): return alias
@@ -159,6 +201,7 @@ enum ClaudeDesktopMutation: Equatable, Sendable {
     var progressLabel: String {
         switch self {
         case .setup: return "Setting up Claude Desktop"
+        case .reviewer, .addModelAndEnableReviewer: return "Saving the Auto mode reviewer"
         case .add: return "Adding model"
         case .remove: return "Removing model"
         case .move: return "Saving model order"
@@ -169,6 +212,10 @@ enum ClaudeDesktopMutation: Equatable, Sendable {
         guard let status, status.gatewayReady else { return false }
         switch self {
         case .setup: return true
+        case .reviewer(true), .addModelAndEnableReviewer:
+            return status.autoModeReviewer?.model == claudeReviewerPreset
+        case .reviewer(false):
+            return status.autoModeReviewer == nil
         case .add(let slug, let alias):
             return status.modelPicker.models.contains {
                 $0.slug == slug && (alias == nil || $0.alias == alias)
@@ -245,6 +292,8 @@ struct ClaudeDesktopView: View {
     @ObservedObject var state: BasetenSwitchState
     let isPreview: Bool
     let viewRequests: () -> Void
+    let openAutoModeReview: () -> Void
+    let takeSetupRequest: () -> Bool
 
     private enum Page { case home, models, connection }
     @State private var page: Page = .home
@@ -259,11 +308,17 @@ struct ClaudeDesktopView: View {
     @ObservedObject private var restart: ClaudeDesktopRestart
     @StateObject private var setup: ClaudeDesktopSetup
 
-    init(state: BasetenSwitchState, isPreview: Bool, viewRequests: @escaping () -> Void) {
+    init(
+        state: BasetenSwitchState, isPreview: Bool, viewRequests: @escaping () -> Void,
+        openAutoModeReview: @escaping () -> Void,
+        takeSetupRequest: @escaping () -> Bool = { false }
+    ) {
         self.state = state
         self.restart = state.claudeDesktopRestart
         self.isPreview = isPreview
         self.viewRequests = viewRequests
+        self.openAutoModeReview = openAutoModeReview
+        self.takeSetupRequest = takeSetupRequest
         _setup = StateObject(
             wrappedValue: ClaudeDesktopSetup(
                 store:
@@ -283,12 +338,7 @@ struct ClaudeDesktopView: View {
         !isPreview && state.canMutateClaudeDesktop && !preparingConnection
             && !setup.phase.isWorking
     }
-    private var connectionSettings: ClaudeDesktopConnectionSettings? {
-        status.map {
-            ClaudeDesktopConnectionSettings(
-                baseURL: $0.baseURL, apiKey: ClaudeDesktopStatus.placeholderKey)
-        }
-    }
+    private var connectionSettings: ClaudeDesktopConnectionSettings? { status?.connectionSettings }
     private var statusIsCurrent: Bool {
         state.gatewayUp && state.routingSnapshot?.desiredMatchesActive == true
             && state.claudeDesktopStatusError == nil
@@ -323,6 +373,7 @@ struct ClaudeDesktopView: View {
         .task {
             guard !isPreview else { return }
             state.ensureModelCatalogLoaded()
+            if takeSetupRequest() { beginConnection() }
             while !Task.isCancelled {
                 state.requestClaudeDesktopStatusRefresh()
                 await state.waitForClaudeDesktopStatusRefresh()
@@ -389,6 +440,8 @@ struct ClaudeDesktopView: View {
                 Text(setupNotice).font(.callout).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            Button("Open Auto mode review", action: openAutoModeReview)
+                .buttonStyle(.link)
             automaticSetup
             selectedModels
         }
@@ -520,6 +573,16 @@ struct ClaudeDesktopView: View {
                     if preparingConnection { ProgressView().controlSize(.small) }
                 }
             }
+        }
+    }
+
+    @ViewBuilder private var autoModeSetupNotice: some View {
+        if let reviewer = status?.autoModeReviewer {
+            let label = configured.first(where: { $0.slug == reviewer.model })?.label ?? reviewer.model
+            Text("Auto mode reviewer is \(label). Connect or reconnect Claude Desktop, or import the generated configuration file, to apply this setting.")
+                .font(.callout).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("claude-desktop-auto-mode-reviewer")
         }
     }
 
@@ -823,6 +886,7 @@ struct ClaudeDesktopView: View {
                     .font(.callout).foregroundStyle(.secondary)
             }
             gatewayCallout
+            autoModeSetupNotice
             Text(
                 "Gateway mode uses Baseten billing and separate local chat history. Your Claude account history stays in standard mode."
             )
@@ -870,7 +934,9 @@ struct ClaudeDesktopView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                 }
                 Text(
-                    "Under Models, enable model discovery and leave the explicit model list empty. Under Capabilities, turn Chat on and Auto mode off."
+                    status?.autoModeReviewer == nil
+                        ? "Under Models, enable model discovery and leave the explicit model list empty. Under Capabilities, turn Chat on and Auto mode off."
+                        : "Save the generated configuration file below and import it from Claude’s configuration picker to apply the Auto mode reviewer. Model discovery and Chat remain enabled."
                 )
                 .font(.callout).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

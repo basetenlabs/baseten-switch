@@ -1,15 +1,37 @@
 import Foundation
 import Darwin
 
+struct ClaudeDesktopAutoModeReviewer: Equatable, Sendable {
+    let model: String
+    let modelID: String
+
+    static func isDiscoveryID(_ value: String) -> Bool {
+        let prefix = "claude-baseten-model-"
+        let digits = value.dropFirst(prefix.count)
+        return value.hasPrefix(prefix) && (1...78).contains(digits.count)
+            && digits.utf8.allSatisfy({ (48...57).contains($0) })
+    }
+
+    init?(model: String, modelID: String) {
+        guard !model.isEmpty, model == model.trimmingCharacters(in: .whitespacesAndNewlines),
+              Self.isDiscoveryID(modelID) else { return nil }
+        self.model = model
+        self.modelID = modelID
+    }
+}
+
 struct ClaudeDesktopConnectionSettings: Equatable, Sendable {
     let baseURL: String
     let apiKey: String
     let authScheme: String
+    let autoModeReviewer: ClaudeDesktopAutoModeReviewer?
 
-    init(baseURL: String, apiKey: String, authScheme: String = "bearer") {
+    init(baseURL: String, apiKey: String, authScheme: String = "bearer",
+         autoModeReviewer: ClaudeDesktopAutoModeReviewer? = nil) {
         self.baseURL = baseURL
         self.apiKey = apiKey
         self.authScheme = authScheme
+        self.autoModeReviewer = autoModeReviewer
     }
 
     func configurationData() throws -> Data {
@@ -20,7 +42,7 @@ struct ClaudeDesktopConnectionSettings: Equatable, Sendable {
               apiKey == "baseten-switch-local", authScheme == "bearer" else {
             throw ClaudeDesktopConfigurationError.invalidConnection
         }
-        return try JSONSerialization.data(withJSONObject: [
+        var settings: [String: Any] = [
             "inferenceProvider": "gateway",
             "inferenceGatewayBaseUrl": baseURL,
             "inferenceCredentialKind": "static",
@@ -28,7 +50,13 @@ struct ClaudeDesktopConnectionSettings: Equatable, Sendable {
             "inferenceGatewayAuthScheme": authScheme,
             "chatTabEnabled": true,
             "autoModeEnabled": false,
-        ], options: [.prettyPrinted, .sortedKeys])
+        ]
+        if let autoModeReviewer {
+            settings.removeValue(forKey: "autoModeEnabled")
+            settings["autoModeClassifierModel"] = autoModeReviewer.modelID
+            settings["inferenceGatewayAutoModeServerChecks"] = false
+        }
+        return try JSONSerialization.data(withJSONObject: settings, options: [.prettyPrinted, .sortedKeys])
     }
 }
 
@@ -155,7 +183,21 @@ struct ClaudeDesktopConfigurationStore {
                   try object(at: root.appendingPathComponent("claude_desktop_config.json"))["deploymentMode"] as? String == "3p",
                   let file = try snapshot(library.appendingPathComponent("\(id).json")) else { return false }
             let settings = try object(file.data)
-            return settings["inferenceProvider"] as? String == "gateway"
+            let policyMatches: Bool
+            if let reviewer = connection.autoModeReviewer {
+                policyMatches = settings["autoModeClassifierModel"] as? String == reviewer.modelID
+                    && settings["inferenceGatewayAutoModeServerChecks"] as? Bool == false
+                    && settings["autoModeEnabled"] == nil
+            } else if try owners()[configurationName] == id {
+                policyMatches = settings["autoModeClassifierModel"] == nil
+                    && settings["inferenceGatewayAutoModeServerChecks"] == nil
+                    && settings["autoModeEnabled"] as? Bool == false
+            } else {
+                // A manually imported Switch profile also needs to be reapplied after opt-out.
+                let classifier = settings["autoModeClassifierModel"] as? String ?? ""
+                policyMatches = !ClaudeDesktopAutoModeReviewer.isDiscoveryID(classifier)
+            }
+            return policyMatches && settings["inferenceProvider"] as? String == "gateway"
                 && settings["inferenceGatewayBaseUrl"] as? String == connection.baseURL
                 && settings["inferenceCredentialKind"] as? String == "static"
                 && settings["inferenceGatewayAuthScheme"] as? String == connection.authScheme
@@ -185,7 +227,11 @@ struct ClaudeDesktopConfigurationStore {
     }
 
     private func validateInputs(_ version: String, _ connection: ClaudeDesktopConnectionSettings) throws {
-        guard ["2.42304.0", "3.6556.1", "3.6556.2"].contains(version) else { throw ClaudeDesktopConfigurationError.unsupportedVersion }
+        let reviewerCompatibleVersions = ["18.35363.2", "18.57950.1", "19.9903.1"]
+        let earlierGatewayVersions = ["2.42304.0", "3.6556.1", "3.6556.2"]
+        guard reviewerCompatibleVersions.contains(version)
+            || (connection.autoModeReviewer == nil && earlierGatewayVersions.contains(version))
+        else { throw ClaudeDesktopConfigurationError.unsupportedVersion }
         _ = try connection.configurationData()
         guard !configurationName.isEmpty, configurationName.count <= 100 else { throw ClaudeDesktopConfigurationError.invalidLibrary }
         try checkPolicy()

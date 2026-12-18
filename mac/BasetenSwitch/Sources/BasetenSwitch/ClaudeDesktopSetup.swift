@@ -85,6 +85,7 @@ final class ClaudeDesktopSetup: ObservableObject {
     private let application: any ClaudeDesktopApplicationControlling
     private let quitTimeout: TimeInterval
     private let discoveryTimeout: TimeInterval
+    private var loadedConnection: ClaudeDesktopConnectionSettings?
 
     init(
         store: ClaudeDesktopConfigurationStore = .init(),
@@ -99,12 +100,22 @@ final class ClaudeDesktopSetup: ObservableObject {
     }
 
     func load(connection: ClaudeDesktopConnectionSettings) {
-        guard case .ready = phase else { return }
-        if store.isConfigured(connection: connection) { phase = .configured }
+        switch phase {
+        case .applying, .confirming: return
+        default: break
+        }
+        if let loadedConnection, loadedConnection != connection { phase = .ready }
+        loadedConnection = connection
+        switch phase {
+        case .ready, .configured:
+            phase = store.isConfigured(connection: connection) ? .configured : .ready
+        default: break
+        }
     }
 
     func prepare(connection: ClaudeDesktopConnectionSettings) {
         guard !phase.isWorking else { return }
+        loadedConnection = connection
         guard let installation = application.installation() else {
             phase = .unavailable("Claude Desktop is not installed. Install it, then try again.")
             return

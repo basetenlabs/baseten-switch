@@ -37,6 +37,11 @@ func parseDesktopOptions(args []string) (mutationOptions, []string, error) {
 			alias = args[i]
 		case "--dry-run":
 			dryRun = true
+		case "--add-model":
+			if len(positional) != 2 || positional[0] != "reviewer" || positional[1] != "on" {
+				return mutationOptions{}, nil, fmt.Errorf("use --add-model only after reviewer on")
+			}
+			positional = append(positional, args[i])
 		case "--before":
 			positional = append(positional, args[i])
 		default:
@@ -65,8 +70,24 @@ func desktopMutationSpec(args []string, opts mutationOptions) (journaledMutation
 		spec.Operation, spec.Key = "setup_claude_desktop", "connection"
 		return spec, nil
 	}
+	addReviewerModel := len(args) == 3 && args[1] == "on" && args[2] == "--add-model"
+	if (len(args) == 2 || addReviewerModel) && args[0] == "reviewer" && opts.PickerAlias == "" && !opts.DryRun {
+		spec.Operation, spec.Key = "set_claude_desktop_reviewer", "auto_mode_classifier_model"
+		switch args[1] {
+		case "on":
+			if addReviewerModel {
+				spec.Operation = "enable_claude_desktop_reviewer_with_model"
+			}
+			spec.RequestedTarget = config.ClaudeAutoModeReviewerPreset
+		case "off":
+			spec.RequestedTarget = "off"
+		default:
+			return spec, fmt.Errorf("use claude-desktop reviewer on|off")
+		}
+		return spec, nil
+	}
 	if len(args) < 3 || args[0] != "models" {
-		return spec, fmt.Errorf("use claude-desktop setup|status|models add <slug>|remove <alias>|move <alias> --before <alias>")
+		return spec, fmt.Errorf("use claude-desktop setup|status|reviewer on|off|models add <slug>|remove <alias>|move <alias> --before <alias>")
 	}
 	spec.RequestedTarget = args[2]
 	switch args[1] {
@@ -148,26 +169,52 @@ func runClaudeDesktop(args []string, out, errOut io.Writer) int {
 	}
 	client := desktopConfigClient(file)
 	if client == nil || config.IsNativeAllowed(*client) || client.ProtocolShape != "anthropic" || !client.Enabled || client.ModelPicker == nil || !client.ModelPicker.Enabled {
-		return failMutation(opts, out, mutationResultForSpec(spec, opts.OperationID, path, exactConfigHash(raw)), "desktop_setup_required", "run claude-desktop setup before managing models", false, 1)
+		return failMutation(opts, out, mutationResultForSpec(spec, opts.OperationID, path, exactConfigHash(raw)), "desktop_setup_required", "run claude-desktop setup before managing models or the reviewer", false, 1)
+	}
+	reviewer := positional[0] == "reviewer"
+	action := positional[1]
+	var model string
+	if reviewer {
+		if client.AutoModeClassifierModel != "" && client.AutoModeClassifierModel != config.ClaudeAutoModeReviewerPreset {
+			return failMutation(opts, out, mutationResultForSpec(spec, opts.OperationID, path, exactConfigHash(raw)), "custom_reviewer_configured", "a custom Auto mode reviewer is configured; update auto_mode_classifier_model in the Switch configuration explicitly", false, 1)
+		}
+		if action == "on" {
+			model = config.ClaudeAutoModeReviewerPreset
+			proposed := *client
+			proposed.AutoModeClassifierModel = model
+			if proposed.DesktopAutoModeClassifierAlias() == "" {
+				if spec.Operation != "enable_claude_desktop_reviewer_with_model" {
+					return failMutation(opts, out, mutationResultForSpec(spec, opts.OperationID, path, exactConfigHash(raw)), "reviewer_model_required", reviewedMutationMessage("reviewer_model_required"), false, 1)
+				}
+				action = "add"
+			}
+		}
+	} else if action == "add" {
+		model = positional[2]
 	}
 	picker := *client.ModelPicker
 	picker.Models = append([]config.ModelPickerModel(nil), picker.Models...)
 	aliasesToAdd := map[string]string{}
-	switch positional[1] {
+	switch action {
 	case "add":
 		if opts.DryRun && !opts.JSON {
 			fmt.Fprintln(errOut, "models add --dry-run requires --json")
 			return 2
 		}
-		if opts.PickerAlias == "" && len(aliasesForSlug(positional[2], client.ModelAliases)) > 1 {
+		aliases := aliasesForSlug(model, client.ModelAliases)
+		if reviewer && len(aliases) > 0 {
+			// Match DesktopAutoModeClassifierAlias when several saved aliases share the preset.
+			opts.PickerAlias = aliases[0]
+		}
+		if opts.PickerAlias == "" && len(aliases) > 1 {
 			choices := []claudePickerPreview{}
-			for _, alias := range aliasesForSlug(positional[2], client.ModelAliases) {
-				choices = append(choices, pickerPreview(alias, positional[2]))
+			for _, alias := range aliases {
+				choices = append(choices, pickerPreview(alias, model))
 			}
-			_ = json.NewEncoder(out).Encode(claudePickerAliasAmbiguity{OK: false, Slug: positional[2], AliasChoices: choices, Error: mutationError{Code: "ambiguous_alias", Message: "multiple configured aliases route to this slug; select one"}})
+			_ = json.NewEncoder(out).Encode(claudePickerAliasAmbiguity{OK: false, Slug: model, AliasChoices: choices, Error: mutationError{Code: "ambiguous_alias", Message: "multiple configured aliases route to this slug; select one"}})
 			return 1
 		}
-		preview, err := buildPickerPreview(positional[2], client.ModelAliases, opts.PickerAlias)
+		preview, err := buildPickerPreview(model, client.ModelAliases, opts.PickerAlias)
 		if err != nil {
 			return failMutation(opts, out, mutationResultForSpec(spec, opts.OperationID, path, exactConfigHash(raw)), "invalid_model", err.Error(), false, 1)
 		}
@@ -216,9 +263,20 @@ func runClaudeDesktop(args []string, out, errOut io.Writer) int {
 				return err
 			}
 		}
-		return config.SetClientModelPicker(previewPath, config.ClaudeDesktopClientName, &picker)
+		if !reviewer || action == "add" {
+			if err := config.SetClientModelPicker(previewPath, config.ClaudeDesktopClientName, &picker); err != nil {
+				return err
+			}
+		}
+		if reviewer {
+			return config.SetClientAutoModeClassifierModel(previewPath, config.ClaudeDesktopClientName, model)
+		}
+		return nil
 	}
 	spec.HumanSuccess = "Claude Desktop models saved. Restart Claude Desktop to refresh its picker."
+	if reviewer {
+		spec.HumanSuccess = "Claude Desktop reviewer saved. Apply the updated profile in Switch or import it manually, then restart Claude Desktop."
+	}
 	return runJournaledMutationLocked(path, raw, mode, opts, out, spec)
 }
 
@@ -247,12 +305,13 @@ type claudeDesktopStatus struct {
 	Configured        bool                           `json:"configured"`
 	Enabled           bool                           `json:"enabled"`
 	Connection        struct {
-		Provider       string `json:"provider"`
-		BaseURL        string `json:"base_url"`
-		APIKey         string `json:"api_key"`
-		AuthScheme     string `json:"auth_scheme"`
-		ModelDiscovery bool   `json:"model_discovery"`
-		AutoMode       bool   `json:"auto_mode"`
+		Provider           string                     `json:"provider"`
+		BaseURL            string                     `json:"base_url"`
+		APIKey             string                     `json:"api_key"`
+		AuthScheme         string                     `json:"auth_scheme"`
+		ModelDiscovery     bool                       `json:"model_discovery"`
+		AutoMode           bool                       `json:"auto_mode"`
+		AutoModeClassifier *desktopAutoModeClassifier `json:"auto_mode_classifier,omitempty"`
 	} `json:"connection"`
 	ModelPicker struct {
 		Enabled bool                 `json:"enabled"`
@@ -272,6 +331,11 @@ type claudeDesktopStatus struct {
 		LastRequest *desktopRequestEvidence `json:"last_request"`
 		Coverage    *desktopRequestCoverage `json:"coverage,omitempty"`
 	} `json:"request_evidence"`
+}
+
+type desktopAutoModeClassifier struct {
+	Model   string `json:"model"`
+	ModelID string `json:"model_id"`
 }
 
 type desktopModelDiscoveryEvidence struct {
@@ -317,6 +381,16 @@ func readClaudeDesktopStatus(path string) (claudeDesktopStatus, error) {
 			return status, fmt.Errorf("Claude Desktop requires an independent Anthropic-shape listener with allow_native: false")
 		}
 		status.Configured, status.Enabled, bind = true, client.Enabled, client.BindAddr
+		if client.AutoModeClassifierModel != "" {
+			if err := config.ValidateRoutingPolicy(file); err != nil {
+				return status, err
+			}
+			status.Connection.AutoMode = true
+			status.Connection.AutoModeClassifier = &desktopAutoModeClassifier{
+				Model:   client.AutoModeClassifierModel,
+				ModelID: gateway.DesktopModelID(client.DesktopAutoModeClassifierAlias(), client.AutoModeClassifierModel),
+			}
+		}
 		if client.ModelPicker != nil {
 			aliases := make([]string, 0, len(client.ModelPicker.Models))
 			for _, row := range client.ModelPicker.Models {

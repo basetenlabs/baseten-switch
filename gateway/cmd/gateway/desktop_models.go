@@ -36,9 +36,9 @@ func (g *Gateway) recordDesktopModelDiscovery(cl *clientListener, generation uin
 	}
 }
 
-// desktopModelID keeps the routing identity separate from its display name.
+// DesktopModelID keeps the routing identity separate from its display name.
 // The versioned input and numeric encoding are part of the stable ID contract.
-func desktopModelID(alias, slug string) string {
+func DesktopModelID(alias, slug string) string {
 	payload, _ := json.Marshal([3]string{"desktop-model-v1", alias, slug})
 	digest := sha256.Sum256(payload)
 	return desktopModelIDPrefix + new(big.Int).SetBytes(digest[:]).String()
