@@ -14,7 +14,7 @@ func TestAutoModeReviewValidDecisions(t *testing.T) {
 	for _, reason := range []string{
 		"missing_script", "insufficient_context", "dependency_pending", "prior_denial",
 		"policy_violation", "destructive_action", "sensitive_data", "outside_scope",
-		"security_risk", "reviewer_unavailable", "invalid_review", "retry_not_requested", "previous_denial",
+		"security_risk", "reviewer_unavailable", "invalid_review", "retry_not_requested", "previous_denial", "pending_read",
 	} {
 		review.Decisions = append(review.Decisions, ReviewDecisionV1{Tool: "Bash", Decision: "deny", Reason: reason})
 	}

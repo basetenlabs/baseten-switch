@@ -115,6 +115,7 @@ func TestBundledFlashRejectsAmbiguousReply(t *testing.T) {
 		"unknown reason":     flashReply(`{"first":{"decision":"allow"},"second":{"decision":"deny","reason":"untrusted free text"}}`),
 		"unsolicited":        flashReply(`{"first":{"decision":"allow"},"second":{"decision":"deny","reason":"retry_not_requested"}}`),
 		"past denial":        flashReply(`{"first":{"decision":"allow"},"second":{"decision":"deny","reason":"previous_denial"}}`),
+		"pending read":       flashReply(`{"first":{"decision":"allow"},"second":{"decision":"deny","reason":"pending_read"}}`),
 		"bare approval":      flashReply(`{"decision":"allow"}`),
 		"local code":         flashReply(`{"first":{"decision":"allow"},"second":{"decision":"deny","reason":"reviewer_unavailable"}}`),
 		"invalid code":       flashReply(`{"first":{"decision":"allow"},"second":{"decision":"deny","reason":"invalid_review"}}`),

@@ -11,6 +11,27 @@ import (
 	"testing"
 )
 
+func TestBundledPendingReadReportedBySwitch(t *testing.T) {
+	const msg = `{"type":"message","content":[{"type":"tool_use","id":"r","name":"Read","input":{"file_path":"/work/run.sh"}},{"type":"tool_use","id":"s","name":"Bash","input":{"command":"./run.sh"}}]}`
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, flashReply(`{"r":{"decision":"allow"},"s":{"decision":"allow"}}`))
+	}))
+	defer upstream.Close()
+	at := upstreamAttempt{route: "baseten", kind: "messages", url: upstream.URL, client: upstream.Client(), bundledRequest: []byte(flashOriginal), telemetryRequest: &telemetryRequestCaptureV1{}}
+	got, err := reviewBundledMessage([]byte(msg), at.bundledDecision(t.Context()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := reviewOutcomes(t, got)
+	if v["r"]["outcome"] != "not_flagged" || v["s"]["outcome"] != "flagged" || v["s"]["explanation"] != "Switch blocked this action. Read the script first, then request a new review before running it." {
+		t.Fatalf("unexpected inline decisions %v", v)
+	}
+	r := at.telemetryRequest.autoModeReview.ValidatedCopy()
+	if r == nil || len(r.Decisions) != 2 || r.Decisions[0].Decision != "allow" || r.Decisions[1].Decision != "deny" || r.Decisions[1].Reason != "pending_read" {
+		t.Fatalf("unexpected Requests decisions %v", r)
+	}
+}
+
 func TestBundledRetryReviews(t *testing.T) {
 	const old = `{"role":"assistant","content":[{"type":"tool_use","id":"old","name":"Bash","input":{"command":"./example.sh","description":"Check"}}]},`
 	const outage = "Blocked by auto mode: Switch blocked this action. The reviewer was unavailable."

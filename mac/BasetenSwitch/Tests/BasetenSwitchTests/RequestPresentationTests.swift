@@ -215,16 +215,18 @@ final class RequestPresentationTests: XCTestCase {
         XCTAssertEqual(success.summary, "Auto mode · GLM-5.3-Flash · Read allowed")
     }
 
-    func testBundledReviewDistinguishesSwitchRetryChecksFromReviewerDenials() throws {
+    func testBundledReviewDistinguishesSwitchChecksFromReviewerDenials() throws {
         let item = try reviewedRequest([
             ["tool": "Bash", "decision": "deny", "reason": "retry_not_requested"],
             ["tool": "Bash", "decision": "deny", "reason": "previous_denial"],
+            ["tool": "Bash", "decision": "deny", "reason": "pending_read"],
             ["tool": "Bash", "decision": "deny", "reason": "prior_denial"],
         ])
         let line = RequestReviewPresentation(try XCTUnwrap(item.autoModeReview))
         XCTAssertEqual(line.denials, [
             "Switch flagged Bash · A new user request is required after a failed review.",
             "Switch flagged Bash · An earlier safety denial still applies.",
+            "Switch flagged Bash · Read the script first, then request a new review before running it.",
             "Bash denied · The action repeated a blocked request.",
         ])
     }
