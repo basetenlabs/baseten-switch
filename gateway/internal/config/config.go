@@ -146,8 +146,10 @@ type Client struct {
 	// gateway alias (must exist in model_aliases), or a raw Baseten slug
 	// (contains "/"). See config/schema.md.
 	ModelRoutes map[string]string `yaml:"model_routes,omitempty" json:"model_routes,omitempty"`
-	// AutoModeClassifierModel selects a standalone reviewer for Claude Code or Claude Desktop.
+	// AutoModeClassifierModel selects a reviewer for Claude Code or Claude Desktop.
 	AutoModeClassifierModel string `yaml:"auto_mode_classifier_model,omitempty" json:"auto_mode_classifier_model,omitempty"`
+	// Existing standalone selections do not opt in to server review.
+	AutoModeServerReview bool `yaml:"auto_mode_server_review,omitempty" json:"auto_mode_server_review,omitempty"`
 	// ModelOptions contains client-scoped provider/model behavior.
 	ModelOptions ModelOptions `yaml:"model_options,omitempty" json:"model_options,omitempty"`
 	// SanitizeHistory enables history repair for anthropic-shape upstreams
@@ -515,6 +517,9 @@ const ClaudeAutoModeReviewerPreset = "zai-org/GLM-5.3-Flash"
 
 func validateAutoModeClassifier(c Client) error {
 	model := c.AutoModeClassifierModel
+	if c.AutoModeServerReview && model != ClaudeAutoModeReviewerPreset {
+		return fmt.Errorf("client %q: auto_mode_server_review requires the Flash reviewer in auto_mode_classifier_model", c.Name)
+	}
 	if model == "" {
 		return nil
 	}

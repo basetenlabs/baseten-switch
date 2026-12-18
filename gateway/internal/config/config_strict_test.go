@@ -47,6 +47,12 @@ func TestValidateAutoModeClassifierModel(t *testing.T) {
 		valid bool
 	}{
 		{"Claude Code", nil, true},
+		{"server review with Flash", func(c *Client) {
+			c.AutoModeServerReview = true
+			c.AutoModeClassifierModel = ClaudeAutoModeReviewerPreset
+		}, true},
+		{"server review without reviewer", func(c *Client) { c.AutoModeServerReview = true; c.AutoModeClassifierModel = "" }, false},
+		{"server review with custom reviewer", func(c *Client) { c.AutoModeServerReview = true }, false},
 		{"Desktop selected model", func(c *Client) {
 			c.Name = ClaudeDesktopClientName
 			c.AllowNative = &allowNative

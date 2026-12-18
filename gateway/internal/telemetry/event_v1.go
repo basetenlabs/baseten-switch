@@ -79,6 +79,7 @@ type EventV1 struct {
 	StrippedToolTypes             []string                  `json:"stripped_tool_types"`
 	ResponsesCompatibility        *ResponsesCompatibilityV1 `json:"responses_compatibility,omitempty"`
 	RequestClassification         *RequestClassificationV1  `json:"request_classification,omitempty"`
+	AutoModeReview                *AutoModeReviewV1         `json:"auto_mode_review,omitempty"`
 	ToolCalls                     int                       `json:"tool_calls"`
 	RequestBytes                  int                       `json:"request_bytes"`
 	requestedReasoningPresentNull bool
@@ -113,6 +114,9 @@ func (e EventV1) EffectiveReasoningEnabledState() JSONFieldStateV1 {
 // created by the gateway continue to omit unknown or inapplicable fields.
 func (e EventV1) MarshalJSON() ([]byte, error) {
 	type eventV1Alias EventV1
+	if !e.AutoModeReview.valid() {
+		e.AutoModeReview = nil
+	}
 	encoded, err := json.Marshal(eventV1Alias(e))
 	if err != nil {
 		return nil, err
@@ -138,7 +142,11 @@ func (e EventV1) MarshalJSON() ([]byte, error) {
 // reasoning fields while retaining the existing pointer API for values.
 func (e *EventV1) UnmarshalJSON(data []byte) error {
 	type eventV1Alias EventV1
-	var decoded eventV1Alias
+	// A bad optional review should not hide the generation from request history.
+	var decoded struct {
+		eventV1Alias
+		AutoModeReview json.RawMessage `json:"auto_mode_review"`
+	}
 	if err := json.Unmarshal(data, &decoded); err != nil {
 		return err
 	}
@@ -146,7 +154,13 @@ func (e *EventV1) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &fields); err != nil {
 		return err
 	}
-	*e = EventV1(decoded)
+	*e = EventV1(decoded.eventV1Alias)
+	if len(decoded.AutoModeReview) > 0 {
+		var review AutoModeReviewV1
+		if json.Unmarshal(decoded.AutoModeReview, &review) == nil && review.valid() {
+			e.AutoModeReview = &review
+		}
+	}
 	e.requestedReasoningPresentNull = explicitJSONNull(
 		fields["requested_reasoning_present"],
 	)
@@ -335,6 +349,8 @@ func (e EventV1) Validate() error {
 		return fmt.Errorf("telemetry fallback model_source = %q is invalid", *e.Fallback.ModelSource)
 	case e.Primary != nil && !e.Fallback.Attempted:
 		return errors.New("telemetry primary summary requires fallback attempted=true")
+	case e.AutoModeReview != nil && !e.AutoModeReview.valid():
+		return errors.New("telemetry auto_mode_review is invalid")
 	case e.ToolCalls < 0:
 		return errors.New("telemetry tool_calls must be nonnegative")
 	case e.RequestBytes < 0:

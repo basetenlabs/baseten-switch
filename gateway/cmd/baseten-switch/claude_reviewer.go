@@ -5,15 +5,27 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 
 	"github.com/basetenlabs/baseten-switch/gateway/internal/config"
 	"github.com/basetenlabs/baseten-switch/gateway/internal/safefile"
 )
 
-const claudeReviewerEnvKey = "CLAUDE_CODE_AUTO_MODE_MODEL"
+const (
+	claudeReviewerEnvKey       = "CLAUDE_CODE_AUTO_MODE_MODEL"
+	claudeReviewerServerEnvKey = "CLAUDE_CODE_AUTO_MODE_SERVER"
+)
+
+// Claude Code can change models during a session. The gateway checks the
+// resolved route per request. Older clients still use the standalone model.
+var claudeReviewerEnv = [...]struct{ key, value string }{
+	{claudeReviewerEnvKey, config.ClaudeAutoModeReviewerPreset},
+	{claudeReviewerServerEnvKey, "1"},
+}
 
 type claudeCodeReviewerStatus struct {
 	Model           string `json:"model"`
+	ServerReview    bool   `json:"server_review"`
 	Connected       bool   `json:"connected"`
 	RoutingEnabled  bool   `json:"routing_enabled"`
 	SettingsPending bool   `json:"settings_pending"`
@@ -31,6 +43,7 @@ func (a *claudeAdapter) reviewerStatus() (claudeCodeReviewerStatus, error) {
 	for _, c := range f.Clients {
 		if c.Name == a.clientName {
 			status.Model = c.AutoModeClassifierModel
+			status.ServerReview = c.AutoModeServerReview
 			status.Connected = c.Enabled
 			break
 		}
@@ -46,17 +59,25 @@ func (a *claudeAdapter) reviewerStatus() (claudeCodeReviewerStatus, error) {
 	}
 	url, _ := envString(env, claudeManagedEnvKey)
 	status.Connected = status.Connected && url == a.desiredURL()
-	current, _ := envString(env, claudeReviewerEnvKey)
 	bak, err := loadClaudeBackup(a.backupPath)
 	if err != nil {
 		return status, err
 	}
-	written, owned := backupWrittenValue(bak, claudeReviewerEnvKey)
-	switch status.Model {
-	case config.ClaudeAutoModeReviewerPreset:
-		status.SettingsPending = !owned || written != status.Model || current != status.Model
-	case "":
-		status.SettingsPending = owned && current == written
+	for _, setting := range claudeReviewerEnv {
+		current, ok := envString(env, setting.key)
+		written, owned := backupWrittenValue(bak, setting.key)
+		switch status.Model {
+		case config.ClaudeAutoModeReviewerPreset:
+			if setting.key == claudeReviewerServerEnvKey && !status.ServerReview {
+				continue
+			}
+			status.SettingsPending = !owned || written != setting.value || current != setting.value
+		case "":
+			status.SettingsPending = owned && ok && current == written
+		}
+		if status.SettingsPending {
+			break
+		}
 	}
 	return status, nil
 }
@@ -81,14 +102,17 @@ func (a *claudeAdapter) reviewer(args []string, out io.Writer) int {
 		fmt.Fprintln(a.out, "usage: baseten-switch claude reviewer on|off|status [--json]")
 		return 2
 	}
+	enabled := verb == "on"
 	model, target := "", "off"
-	if verb == "on" {
+	if enabled {
 		model, target = config.ClaudeAutoModeReviewerPreset, config.ClaudeAutoModeReviewerPreset
 	}
 	spec := journaledMutationSpec{
 		Operation: "set_claude_code_reviewer", Surface: mutationSurfaceClaude, Client: "claude-code",
 		Key: "auto_mode_classifier_model", RequestedTarget: target,
-		Apply: func(path string) error { return config.SetClientAutoModeClassifierModel(path, a.clientName, model) },
+		Apply: func(path string) error {
+			return config.SetClientAutoModeReviewer(path, a.clientName, model, enabled)
+		},
 	}
 	output := out
 	if !opts.JSON {
@@ -116,10 +140,10 @@ func (a *claudeAdapter) reviewer(args []string, out io.Writer) int {
 	if status.Model != "" && status.Model != config.ClaudeAutoModeReviewerPreset {
 		return failMutation(opts, output, result, "custom_reviewer_configured", "a custom reviewer is configured", false, 1)
 	}
-	if model != "" && (!status.Connected || !status.RoutingEnabled) {
+	if enabled && (!status.Connected || !status.RoutingEnabled) {
 		return failMutation(opts, output, result, "reviewer_claude_unavailable", "connect Claude Code and turn on routing overrides", false, 1)
 	}
-	settings, err := a.prepareReviewerSettings(model)
+	settings, err := a.prepareReviewerSettings(enabled)
 	if err != nil {
 		return failMutation(opts, output, result, "reviewer_settings_conflict", err.Error(), true, 1)
 	}
@@ -132,10 +156,14 @@ func (a *claudeAdapter) reviewer(args []string, out io.Writer) int {
 		return failMutation(opts, output, result, "reviewer_settings_conflict", "could not confirm the reviewer config mutation", true, 1)
 	}
 	if rc == 0 {
-		// A replay may describe a mutation superseded by a later choice.
-		// Apply settings only while the journal's desired config is current.
+		// A replay can describe a superseded choice, or a standalone
+		// opt-in from an older release with the same reviewer model.
 		raw, _, readErr := readExactConfig(a.configPath)
-		if readErr != nil || exactConfigHash(raw) != result.DesiredConfigHash {
+		var current config.File
+		if readErr != nil || exactConfigHash(raw) != result.DesiredConfigHash ||
+			config.UnmarshalStrict(raw, &current) != nil || !slices.ContainsFunc(current.Clients, func(c config.Client) bool {
+			return c.Name == a.clientName && c.AutoModeClassifierModel == model && c.AutoModeServerReview == enabled
+		}) {
 			return failMutation(opts, output, result, "stale_config_hash", "the reviewer setting changed", true, 1)
 		}
 		if err := a.commitReviewerSettings(settings); err != nil {
@@ -165,7 +193,7 @@ type claudeReviewerSettings struct {
 	restore  bool
 }
 
-func (a *claudeAdapter) prepareReviewerSettings(model string) (*claudeReviewerSettings, error) {
+func (a *claudeAdapter) prepareReviewerSettings(enabled bool) (*claudeReviewerSettings, error) {
 	root, snap, err := readClaudeSettings(a.settingsPath)
 	if err != nil {
 		return nil, err
@@ -178,30 +206,13 @@ func (a *claudeAdapter) prepareReviewerSettings(model string) (*claudeReviewerSe
 	if err != nil {
 		return nil, err
 	}
-	written, owned := backupWrittenValue(bak, claudeReviewerEnvKey)
-	if model == "" && !owned {
-		return nil, nil
-	}
 	if bak != nil && (bak.ConfigPath != a.settingsPath || !claudeBackupTargetSafe(bak, snap) || a.poisonedBackup(bak)) {
 		return nil, fmt.Errorf("the Claude settings backup does not match the current settings file")
 	}
-	current, isString := envString(env, claudeReviewerEnvKey)
-	if model != "" {
+	if enabled {
 		url, _ := envString(env, claudeManagedEnvKey)
 		if url != a.desiredURL() {
 			return nil, fmt.Errorf("Claude Code settings are no longer connected to Switch")
-		}
-		if _, exists := env[claudeReviewerEnvKey]; exists && !isString {
-			return nil, fmt.Errorf("the Claude reviewer setting is not a string")
-		}
-		if owned && current == model && written == model {
-			return nil, nil
-		}
-		if owned && current != written {
-			previous, existed := bak.Values[claudeReviewerEnvKey]
-			if previous != current || existed != isString {
-				return nil, fmt.Errorf("the Claude reviewer setting was changed outside Switch")
-			}
 		}
 		if bak == nil {
 			bak = &claudeBackup{
@@ -211,20 +222,50 @@ func (a *claudeAdapter) prepareReviewerSettings(model string) (*claudeReviewerSe
 			}
 		}
 		a.initializeWrittenValues(bak, env)
-		if !backupCovers(bak, claudeReviewerEnvKey) {
-			recordBackupKey(bak, claudeReviewerEnvKey, current, isString)
+	}
+	changed := false
+	for _, setting := range claudeReviewerEnv {
+		key := setting.key
+		current, isString := envString(env, key)
+		written, owned := backupWrittenValue(bak, key)
+		if !enabled {
+			if !owned {
+				continue
+			}
+			if isString && current == written {
+				if previous, ok := bak.Values[key]; ok {
+					env[key] = previous
+				} else {
+					delete(env, key)
+				}
+			}
+			changed = true
+			continue
 		}
-		env[claudeReviewerEnvKey] = model
-		recordWrittenValues(bak, env, []string{claudeReviewerEnvKey})
-	} else if isString && current == written {
-		if previous, ok := bak.Values[claudeReviewerEnvKey]; ok {
-			env[claudeReviewerEnvKey] = previous
-		} else {
-			delete(env, claudeReviewerEnvKey)
+		if _, exists := env[key]; exists && !isString {
+			return nil, fmt.Errorf("the Claude reviewer setting is not a string")
 		}
+		if owned && current == setting.value && written == setting.value {
+			continue
+		}
+		if owned && current != written {
+			previous, existed := bak.Values[key]
+			if previous != current || existed != isString {
+				return nil, fmt.Errorf("the Claude reviewer setting was changed outside Switch")
+			}
+		}
+		if !backupCovers(bak, key) {
+			recordBackupKey(bak, key, current, isString)
+		}
+		env[key] = setting.value
+		bak.WrittenValues[key] = setting.value
+		changed = true
+	}
+	if !changed {
+		return nil, nil
 	}
 	recordClaudeBackupFile(bak, snap)
-	return &claudeReviewerSettings{root: root, snapshot: snap, backup: bak, restore: model == ""}, nil
+	return &claudeReviewerSettings{root: root, snapshot: snap, backup: bak, restore: !enabled}, nil
 }
 
 func (a *claudeAdapter) commitReviewerSettings(settings *claudeReviewerSettings) error {
@@ -244,13 +285,10 @@ func (a *claudeAdapter) commitReviewerSettings(settings *claudeReviewerSettings)
 		return err
 	}
 	if settings.restore {
-		delete(bak.WrittenValues, claudeReviewerEnvKey)
-		delete(bak.Values, claudeReviewerEnvKey)
-		for i, key := range bak.Missing {
-			if key == claudeReviewerEnvKey {
-				bak.Missing = append(bak.Missing[:i], bak.Missing[i+1:]...)
-				break
-			}
+		for _, setting := range claudeReviewerEnv {
+			delete(bak.WrittenValues, setting.key)
+			delete(bak.Values, setting.key)
+			bak.Missing = slices.DeleteFunc(bak.Missing, func(key string) bool { return key == setting.key })
 		}
 	}
 	bak.WrittenHash = sha256Hex(raw)

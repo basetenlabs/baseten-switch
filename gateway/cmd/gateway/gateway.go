@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -212,6 +213,7 @@ type resolvedClientConfig struct {
 	// "/"). Empty map means no pins. See config/schema.md.
 	ModelRoutes             map[string]string
 	AutoModeClassifierModel string
+	AutoModeServerReview    bool
 	// ModelOptions is the immutable, client-scoped provider/model reasoning
 	// policy for this listener generation.
 	ModelOptions    config.ModelOptions
@@ -283,6 +285,7 @@ func (r resolvedClientConfig) hash() string {
 	fmt.Fprintln(h, r.TTFTTimeout)
 	fmt.Fprintln(h, r.DefaultModel)
 	fmt.Fprintln(h, r.AutoModeClassifierModel)
+	fmt.Fprintln(h, r.AutoModeServerReview)
 	keys := make([]string, 0, len(r.ModelAliases))
 	for k := range r.ModelAliases {
 		keys = append(keys, k)
@@ -2078,6 +2081,10 @@ func (g *Gateway) forwardMessages(cl *clientListener, w http.ResponseWriter, r *
 		w = newTraceResponseWriter(w, trace)
 		defer trace.finalizeDefault()
 	}
+	// Standalone checks (including older clients) retain the existing
+	// classifier policy. Only model requests can carry a server check.
+	bundled := classification == nil && bundledClient(cl.cfg)
+	original := body
 	requestedReasoning := reasoning.InspectAnthropicMessages(body)
 	// History repair for anthropic-shape upstreams: harnesses replay
 	// prior turns containing empty text blocks and (after a route flip
@@ -2105,6 +2112,9 @@ func (g *Gateway) forwardMessages(cl *clientListener, w http.ResponseWriter, r *
 		return
 	}
 	for i := range attempts {
+		if bundled {
+			attempts[i].enableBundledReview(r.Header, original)
+		}
 		attempts[i].res.Sanitized = sanitized
 	}
 	applyMultimodalStateForRequest(cl, attempts, "messages", body)
@@ -2218,13 +2228,14 @@ func (g *Gateway) forwardResponses(cl *clientListener, w http.ResponseWriter, r 
 // request: the route it represents, the resolved endpoint URL, the
 // (possibly model-rewritten) body, auth headers and HTTP client.
 type upstreamAttempt struct {
-	route        string
-	kind         string
-	url          string
-	res          proxy.RewriteResult
-	headers      http.Header
-	client       *http.Client
-	modelForCost string
+	bundledRequest []byte
+	route          string
+	kind           string
+	url            string
+	res            proxy.RewriteResult
+	headers        http.Header
+	client         *http.Client
+	modelForCost   string
 	// catalogSnapshot is captured once per logical harness request and shared
 	// by routing, policy resolution, every attempt, forwarding, and telemetry.
 	catalogSnapshot *pricing.Snapshot
@@ -4178,7 +4189,12 @@ attemptLoop:
 		return
 	}
 	if at.normalizeAnthropicUsage {
-		g.relayBasetenAnthropic(cl, w, resp, at, isStream, start)
+		if err := at.attachBundledReview(r.Context(), resp); err != nil {
+			log.Print("server review rejected incomplete response")
+			g.reject(w, http.StatusBadGateway, "Switch could not verify the model response")
+			return
+		}
+		g.relayBasetenAnthropic(r.Context(), cl, w, resp, at, isStream, start)
 		return
 	}
 
@@ -4353,7 +4369,7 @@ func (fw flushWriter) Write(p []byte) (int, error) {
 // 2026-07-21). Non-streaming bodies are rewritten in full; SSE is normalized
 // per event as it flows so streams are never buffered end to end. Telemetry
 // parses the emitted (normalized) bytes so it matches what the client sees.
-func (g *Gateway) relayBasetenAnthropic(cl *clientListener, w http.ResponseWriter, resp *http.Response, at upstreamAttempt, isStream bool, start time.Time) {
+func (g *Gateway) relayBasetenAnthropic(ctx context.Context, cl *clientListener, w http.ResponseWriter, resp *http.Response, at upstreamAttempt, isStream bool, start time.Time) {
 	res := at.res
 	upstreamCE := resp.Header.Get("Content-Encoding")
 	upstreamCT := resp.Header.Get("Content-Type")
@@ -4413,10 +4429,8 @@ func (g *Gateway) relayBasetenAnthropic(cl *clientListener, w http.ResponseWrite
 	var firstDeltaAt time.Time
 	responseComplete := false
 	var relayErr error
-	br := bufio.NewReader(resp.Body)
-	for {
-		line, rerr := br.ReadBytes('\n')
-		if len(line) > 0 {
+	writeLines := func(frame []byte) error {
+		for line := range bytes.Lines(frame) {
 			out := line
 			// Rewrite only the JSON on data: lines; event:/blank framing
 			// lines pass through byte for byte.
@@ -4434,19 +4448,47 @@ func (g *Gateway) relayBasetenAnthropic(cl *clientListener, w http.ResponseWrite
 			}
 			collected.Write(out)
 			if werr != nil {
-				relayErr = werr
-				break
+				return werr
 			}
 			if firstDeltaAt.IsZero() && containsOutputDelta(collected.Bytes()) {
 				firstDeltaAt = time.Now()
 			}
 		}
-		if rerr != nil {
-			responseComplete = errors.Is(rerr, io.EOF)
-			if !responseComplete {
-				relayErr = rerr
+		return nil
+	}
+	if len(at.bundledRequest) > 0 && resp.StatusCode == http.StatusOK {
+		tail, err := reviewBundledStream(resp.Body, at.bundledDecision(ctx), writeLines)
+		if err != nil || ctx.Err() != nil {
+			relayErr = err
+			if ctx.Err() != nil {
+				relayErr = ctx.Err()
+			} else if errors.Is(err, errBundledResponse) {
+				log.Print("server review rejected incomplete stream")
+				_ = writeLines([]byte("event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Switch could not verify the model response\"}}\n\n"))
 			}
-			break
+		} else {
+			relayErr = writeLines(tail)
+			responseComplete = relayErr == nil
+			if responseComplete {
+				log.Print("server review completed stream=true")
+			}
+		}
+	} else {
+		br := bufio.NewReader(resp.Body)
+		for {
+			line, rerr := br.ReadBytes('\n')
+			if len(line) > 0 {
+				if relayErr = writeLines(line); relayErr != nil {
+					break
+				}
+			}
+			if rerr != nil {
+				responseComplete = errors.Is(rerr, io.EOF)
+				if !responseComplete {
+					relayErr = rerr
+				}
+				break
+			}
 		}
 	}
 	md := usage.ParseSSEUsageWithSaw(usage.MaybeDecompress(collected.Bytes(), upstreamCE))
@@ -5044,6 +5086,7 @@ func resolveFromFile(f *config.File) ([]resolvedClientConfig, error) {
 			SubagentRouting:         c.SubagentRouting,
 			ModelRoutes:             c.ModelRoutes,
 			AutoModeClassifierModel: c.AutoModeClassifierModel,
+			AutoModeServerReview:    c.AutoModeServerReview,
 			ModelOptions:            cloneModelOptions(c.ModelOptions),
 			SanitizeHistory:         sanitize,
 			FallbackRoute:           fb,

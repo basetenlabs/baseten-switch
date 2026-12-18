@@ -4,6 +4,7 @@ import Darwin
 struct ClaudeDesktopAutoModeReviewer: Equatable, Sendable {
     let model: String
     let modelID: String
+    let serverReview: Bool?
 
     static func isDiscoveryID(_ value: String) -> Bool {
         let prefix = "claude-baseten-model-"
@@ -12,29 +13,40 @@ struct ClaudeDesktopAutoModeReviewer: Equatable, Sendable {
             && digits.utf8.allSatisfy({ (48...57).contains($0) })
     }
 
-    init?(model: String, modelID: String) {
+    init?(model: String, modelID: String, serverReview: Bool? = nil) {
         guard !model.isEmpty, model == model.trimmingCharacters(in: .whitespacesAndNewlines),
               Self.isDiscoveryID(modelID) else { return nil }
         self.model = model
         self.modelID = modelID
+        self.serverReview = serverReview
     }
 }
 
 struct ClaudeDesktopConnectionSettings: Equatable, Sendable {
+    static let serverReviewVersion = "19.39161.1"
+
     let baseURL: String
     let apiKey: String
     let authScheme: String
     let autoModeReviewer: ClaudeDesktopAutoModeReviewer?
+    let serverReviewEligible: Bool
 
     init(baseURL: String, apiKey: String, authScheme: String = "bearer",
-         autoModeReviewer: ClaudeDesktopAutoModeReviewer? = nil) {
+         autoModeReviewer: ClaudeDesktopAutoModeReviewer? = nil, offersGLM54: Bool = false) {
         self.baseURL = baseURL
         self.apiKey = apiKey
         self.authScheme = authScheme
         self.autoModeReviewer = autoModeReviewer
+        self.serverReviewEligible = offersGLM54 && autoModeReviewer?.model == claudeReviewerPreset
     }
 
-    func configurationData() throws -> Data {
+    // An older Switch CLI has no server preference. Preserve standalone review in that case.
+    func serverReviewPreference(appVersion: String?) -> Bool? {
+        guard serverReviewEligible, appVersion == Self.serverReviewVersion else { return nil }
+        return autoModeReviewer?.serverReview
+    }
+
+    func configurationData(appVersion: String? = nil) throws -> Data {
         guard let url = URLComponents(string: baseURL), url.scheme == "http",
               ["127.0.0.1", "localhost", "[::1]", "::1"].contains(url.host ?? ""),
               let port = url.port, (1...65535).contains(port), url.user == nil,
@@ -53,8 +65,9 @@ struct ClaudeDesktopConnectionSettings: Equatable, Sendable {
         ]
         if let autoModeReviewer {
             settings.removeValue(forKey: "autoModeEnabled")
+            // Desktop has one profile for the entire picker. Other models still need their standalone reviewer.
             settings["autoModeClassifierModel"] = autoModeReviewer.modelID
-            settings["inferenceGatewayAutoModeServerChecks"] = false
+            settings["inferenceGatewayAutoModeServerChecks"] = serverReviewPreference(appVersion: appVersion) == true
         }
         return try JSONSerialization.data(withJSONObject: settings, options: [.prettyPrinted, .sortedKeys])
     }
@@ -115,22 +128,22 @@ struct ClaudeDesktopConfigurationStore {
 
     func validate(appVersion: String, connection: ClaudeDesktopConnectionSettings) throws {
         try access {
-            try validateInputs(appVersion, connection)
+            let profile = try validateInputs(appVersion, connection)
             let recovery = try recoveryRecord()
             if let recovery { try checkRecovery(recovery) }
-            _ = try prepare(connection, recovery: recovery)
+            _ = try prepare(profile, recovery: recovery)
         }
     }
 
     func apply(appVersion: String, connection: ClaudeDesktopConnectionSettings,
                isClaudeRunning: () -> Bool) throws -> ClaudeDesktopConfigurationReceipt {
         try access {
-            try validateInputs(appVersion, connection)
+            let profile = try validateInputs(appVersion, connection)
             guard !isClaudeRunning() else { throw ClaudeDesktopConfigurationError.running }
             if let recovery = try recoveryRecord() {
                 try restore(recovery, isClaudeRunning: isClaudeRunning)
             }
-            let plan = try prepare(connection)
+            let plan = try prepare(profile)
             guard !isClaudeRunning() else { throw ClaudeDesktopConfigurationError.running }
             try makeDirectory(state)
             let backup = state.appendingPathComponent(UUID().uuidString)
@@ -171,9 +184,9 @@ struct ClaudeDesktopConfigurationStore {
         }
     }
 
-    func isConfigured(connection: ClaudeDesktopConnectionSettings) -> Bool {
+    func isConfigured(connection: ClaudeDesktopConnectionSettings, appVersion: String? = nil) -> Bool {
         do {
-            _ = try connection.configurationData()
+            _ = try connection.configurationData(appVersion: appVersion)
             try checkPolicy()
             guard try snapshot(pending) == nil else { return false }
             let meta = try metadata()
@@ -185,8 +198,9 @@ struct ClaudeDesktopConfigurationStore {
             let settings = try object(file.data)
             let policyMatches: Bool
             if let reviewer = connection.autoModeReviewer {
+                let serverReview = connection.serverReviewPreference(appVersion: appVersion) == true
                 policyMatches = settings["autoModeClassifierModel"] as? String == reviewer.modelID
-                    && settings["inferenceGatewayAutoModeServerChecks"] as? Bool == false
+                    && settings["inferenceGatewayAutoModeServerChecks"] as? Bool == serverReview
                     && settings["autoModeEnabled"] == nil
             } else if try owners()[configurationName] == id {
                 policyMatches = settings["autoModeClassifierModel"] == nil
@@ -226,18 +240,19 @@ struct ClaudeDesktopConfigurationStore {
         let createdDirectories: [String]
     }
 
-    private func validateInputs(_ version: String, _ connection: ClaudeDesktopConnectionSettings) throws {
-        let reviewerCompatibleVersions = ["18.35363.2", "18.57950.1", "19.9903.1"]
+    private func validateInputs(_ version: String, _ connection: ClaudeDesktopConnectionSettings) throws -> Data {
+        let reviewerCompatibleVersions = ["18.35363.2", "18.57950.1", "19.9903.1", ClaudeDesktopConnectionSettings.serverReviewVersion]
         let earlierGatewayVersions = ["2.42304.0", "3.6556.1", "3.6556.2"]
         guard reviewerCompatibleVersions.contains(version)
             || (connection.autoModeReviewer == nil && earlierGatewayVersions.contains(version))
         else { throw ClaudeDesktopConfigurationError.unsupportedVersion }
-        _ = try connection.configurationData()
+        let profile = try connection.configurationData(appVersion: version)
         guard !configurationName.isEmpty, configurationName.count <= 100 else { throw ClaudeDesktopConfigurationError.invalidLibrary }
         try checkPolicy()
         try checkPath(root, directory: true)
         try checkPath(library, directory: true)
         try checkPath(state, directory: true)
+        return profile
     }
 
     private func checkPolicy() throws {
@@ -251,7 +266,7 @@ struct ClaudeDesktopConfigurationStore {
         }
     }
 
-    private func prepare(_ connection: ClaudeDesktopConnectionSettings, recovery: Recovery? = nil) throws -> [Write] {
+    private func prepare(_ profile: Data, recovery: Recovery? = nil) throws -> [Write] {
         var meta = try metadata(recovery: recovery)
         var entries = meta["entries"] as? [[String: Any]] ?? []
         var owned = try owners(recovery: recovery)
@@ -277,7 +292,7 @@ struct ClaudeDesktopConfigurationStore {
         guard config["hybridPointer"] == nil || config["hybridPointer"] is NSNull else { throw ClaudeDesktopConfigurationError.invalidLibrary }
         config["deploymentMode"] = "3p"
         let values: [(String, Data)] = [
-            ("Claude-3p/configLibrary/\(id).json", try connection.configurationData()),
+            ("Claude-3p/configLibrary/\(id).json", profile),
             ("Claude-3p/configLibrary/_meta.json", try json(meta)),
             (configPath, try json(config)),
             ("Baseten Switch/Claude Desktop Setup/ownership.json", try json(owned)),

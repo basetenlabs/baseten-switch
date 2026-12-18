@@ -77,7 +77,7 @@ const (
 
 // claudeOnEnvKeys is the complete settings env state installed by
 // `claude on`. claudeManagedEnvKeys also includes the retired
-// settings-side subagent key so `off` can still clean up old installs.
+// settings-side subagent key and the optional reviewer settings for `off`.
 var (
 	claudeOnEnvKeys = []string{
 		claudeManagedEnvKey,
@@ -90,6 +90,7 @@ var (
 		claudeToolSearchEnvKey,
 		claudeSubagentEnvKey,
 		claudeReviewerEnvKey,
+		claudeReviewerServerEnvKey,
 	}
 )
 

@@ -269,7 +269,7 @@ func runClaudeDesktop(args []string, out, errOut io.Writer) int {
 			}
 		}
 		if reviewer {
-			return config.SetClientAutoModeClassifierModel(previewPath, config.ClaudeDesktopClientName, model)
+			return config.SetClientAutoModeReviewer(previewPath, config.ClaudeDesktopClientName, model, model == config.ClaudeAutoModeReviewerPreset)
 		}
 		return nil
 	}
@@ -334,8 +334,9 @@ type claudeDesktopStatus struct {
 }
 
 type desktopAutoModeClassifier struct {
-	Model   string `json:"model"`
-	ModelID string `json:"model_id"`
+	ServerReview bool   `json:"server_review"`
+	Model        string `json:"model"`
+	ModelID      string `json:"model_id"`
 }
 
 type desktopModelDiscoveryEvidence struct {
@@ -387,8 +388,9 @@ func readClaudeDesktopStatus(path string) (claudeDesktopStatus, error) {
 			}
 			status.Connection.AutoMode = true
 			status.Connection.AutoModeClassifier = &desktopAutoModeClassifier{
-				Model:   client.AutoModeClassifierModel,
-				ModelID: gateway.DesktopModelID(client.DesktopAutoModeClassifierAlias(), client.AutoModeClassifierModel),
+				ServerReview: client.AutoModeServerReview,
+				Model:        client.AutoModeClassifierModel,
+				ModelID:      gateway.DesktopModelID(client.DesktopAutoModeClassifierAlias(), client.AutoModeClassifierModel),
 			}
 		}
 		if client.ModelPicker != nil {

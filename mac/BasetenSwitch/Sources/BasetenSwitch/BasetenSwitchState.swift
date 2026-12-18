@@ -1997,6 +1997,7 @@ final class BasetenSwitchState: ObservableObject {
             await readClaudeCodeReviewerStatus()
             let statusMatches = claudeCodeReviewerStatus.map {
                 $0.model == (enabled ? claudeReviewerPreset : "") && !$0.settingsPending
+                    && ($0.serverReview ?? false) == enabled
             } == true
             let receipt = attempt.receipt
             let confirmed = attempt.result.succeeded && receipt?.operationID == operationID

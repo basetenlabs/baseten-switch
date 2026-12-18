@@ -1077,9 +1077,9 @@ func SetClientScalars(path string, clientName string, set map[string]string) err
 	return writeFileAtomic(path, out, st.Mode().Perm())
 }
 
-// SetClientAutoModeClassifierModel updates one Claude client's standalone reviewer.
+// SetClientAutoModeReviewer writes the reviewer and explicit per-client opt-in together.
 // An empty model returns that client to its default reviewer configuration.
-func SetClientAutoModeClassifierModel(path, clientName, model string) error {
+func SetClientAutoModeReviewer(path, clientName, model string, serverReview bool) error {
 	file, err := Load(path)
 	if err != nil {
 		return err
@@ -1088,15 +1088,16 @@ func SetClientAutoModeClassifierModel(path, clientName, model string) error {
 	if !ok {
 		return fmt.Errorf("no client named %q", clientName)
 	}
-	if client.AutoModeClassifierModel == model {
+	if client.AutoModeClassifierModel == model && client.AutoModeServerReview == serverReview {
 		return nil
 	}
 	check := *client
 	check.AutoModeClassifierModel = model
+	check.AutoModeServerReview = serverReview
 	if err := validateAutoModeClassifier(check); err != nil {
 		return err
 	}
-	return SetClientScalars(path, clientName, map[string]string{"auto_mode_classifier_model": model})
+	return SetClientScalars(path, clientName, map[string]string{"auto_mode_classifier_model": model, "auto_mode_server_review": strconv.FormatBool(serverReview)})
 }
 
 // SetClientMapEntries rewrites the entries of a single map-valued key
@@ -1331,6 +1332,8 @@ func scalarFieldValue(c *Client, key string) string {
 		return c.NativeFallbackModel
 	case "auto_mode_classifier_model":
 		return c.AutoModeClassifierModel
+	case "auto_mode_server_review":
+		return strconv.FormatBool(c.AutoModeServerReview)
 	case "enabled":
 		// Bool field rendered back to the written token; never "", so
 		// the missing-value check in scalarVerify cannot false-fire.

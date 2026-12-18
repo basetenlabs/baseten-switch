@@ -117,6 +117,17 @@ To opt in, connect Claude Code and turn on Routing Overrides. Open
 Start a new Claude Code session after turning the reviewer on or off.
 The CLI also supports `baseten-switch claude reviewer on|off|status`.
 
+With GLM-5.4 on Baseten, supported Claude clients can request a review
+as part of a model response. Switch streams text as it arrives and holds
+tool calls until the batch has a complete review. If the response has no
+review, Switch asks GLM-5.3-Flash to evaluate the proposed actions. This
+adds a separate Baseten inference call for each batch of tools.
+
+Existing standalone reviewer selections stay in place after an upgrade.
+To opt in to server review, turn the reviewer off and back on for that
+client, or run its `reviewer on` command again. Other models and clients
+that send separate checks keep their existing review routes.
+
 New installations also append the configured Baseten rows to Claude Code's
 `/model` picker. Claude continues to own and update its native model choices.
 The picker rows use stable aliases from `model_aliases`, so selection and
@@ -170,7 +181,7 @@ separately. If Claude has not connected, finish its startup prompts and choose
 **Check again**.
 
 Switch supports automatic setup with or without the reviewer on Claude Desktop
-**18.35363.2**, **18.57950.1**, and **19.9903.1**. On **2.42304.0**, **3.6556.1**,
+**18.35363.2**, **18.57950.1**, **19.9903.1**, and **19.39161.1**. On **2.42304.0**, **3.6556.1**,
 and **3.6556.2**, automatic setup requires the reviewer to be off. For other
 versions, use the manual guide. Switch preserves unrelated local configurations
 and refuses automatic changes when Claude has managed preferences or
@@ -201,6 +212,10 @@ Desktop. You can also import a fresh Switch configuration file manually.
 From the CLI, use `baseten-switch claude-desktop reviewer on --add-model`
 to add the model if needed. If it is already listed, `reviewer on` is enough.
 Use `baseten-switch claude-desktop reviewer off` to disable review.
+
+Desktop **19.39161.1** can request server review when GLM-5.4 is in the
+picker. Select GLM-5.4 in the Code tab for this path. Earlier supported
+Desktop versions use standalone checks.
 
 Each selected model has a stable, opaque discovery ID, with its model name shown
 separately. Removing a model prevents new requests using either its discovery ID
@@ -337,8 +352,9 @@ enabled environment fallback.
 
 ### Why are Auto mode checks failing?
 
-Open **Requests** and look for an Auto check. A successful coding request
-does not mean its permission check succeeded. If you see no check for an
+Open **Requests** and look for the review on the GLM-5.4 request or a
+separate **Auto check**. A successful coding request can include a denied
+tool call. If you see no check for an
 action, Claude may have handled it locally or Switch may have rejected
 the request before forwarding it. Check the error in Claude as well.
 
@@ -350,8 +366,10 @@ the request before forwarding it. Check the error in Claude as well.
   session or apply the latest Desktop profile and restart Desktop. Switch
   rejects recognized Desktop checks from an outdated reviewer selection.
 
-If a review fails, check the tool result in Claude before trying again.
-A failed review is not approval to run the action.
+If the reviewer was unavailable or returned an invalid result, the checked
+action stays blocked. Ask Claude to try again when the reviewer is working.
+A new proposal needs a fresh verdict. An earlier safety denial for the same
+action still applies when it appears in the conversation history.
 
 ## Upgrade
 

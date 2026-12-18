@@ -6,6 +6,9 @@ struct ClaudeCodeReviewerStatus: Decodable {
     let connected: Bool
     let routingEnabled: Bool
     let settingsPending: Bool
+    let serverReview: Bool?
+
+    var standaloneOnly: Bool { model == claudeReviewerPreset && serverReview == false }
 }
 
 struct ClaudeSettingsView: View {
@@ -24,6 +27,7 @@ struct ClaudeSettingsView: View {
     private var canChange: Bool { !isPreview && state.canMutateClaudeDesktop }
     private var codeEnabled: Bool { code?.model == claudeReviewerPreset }
     private var desktopEnabled: Bool { desktop?.autoModeReviewer?.model == claudeReviewerPreset }
+    private let standaloneDetail = "Using standalone review. Turn this off and back on to enable server review for GLM-5.4."
 
     var body: some View {
         ScrollViewReader { scroll in
@@ -98,7 +102,7 @@ struct ClaudeSettingsView: View {
             if state.savingClaudeCodeReviewer {
                 ProgressView().controlSize(.small)
             } else if code?.settingsPending == true {
-                Button("Retry") { state.requestClaudeCodeReviewer(codeEnabled) }
+                Button(code?.standaloneOnly == true ? "Enable server review" : "Retry") { state.requestClaudeCodeReviewer(codeEnabled) }
                     .disabled(!canChange || codeEnabled
                         && (code?.connected != true || code?.routingEnabled != true))
             } else if codeEnabled && code?.routingEnabled == true {
@@ -136,16 +140,23 @@ struct ClaudeSettingsView: View {
         guard let code else { return "Waiting for Claude Code settings from Switch." }
         if !code.connected { return "Reconnect Claude Code to use the saved reviewer." }
         if !code.routingEnabled { return "Turn on Routing Overrides to use the saved reviewer." }
+        if code.standaloneOnly && code.settingsPending {
+            return "Syncing these settings will enable server review for GLM-5.4."
+        }
         if code.settingsPending { return "Claude Code settings need to be synchronized." }
         if !codeEnabled { return "Uses Claude Code’s configured review settings." }
+        if code.standaloneOnly && review?.isError != true { return standaloneDetail }
         return reviewDetail(review) ?? "Restart the Claude Code session to apply."
     }
 
-    private var desktopConnectionMatches: Bool {
-        guard let desktop, desktop.gatewayReady else { return false }
+    private var desktopProfile: (matches: Bool, standaloneOnly: Bool) {
+        guard let desktop, desktop.gatewayReady else { return (false, false) }
         let store = ClaudeDesktopConfigurationStore(
             configurationName: state.variant.channel == .stable ? "Baseten Switch" : "Baseten Switch Preview")
-        return store.isConfigured(connection: desktop.connectionSettings)
+        let connection = desktop.connectionSettings
+        let version = connection.serverReviewEligible ? SystemClaudeDesktopApplication().installation()?.version : nil
+        return (store.isConfigured(connection: connection, appVersion: version),
+                connection.serverReviewPreference(appVersion: version) == false)
     }
 
     private var desktopRow: some View {
@@ -155,7 +166,8 @@ struct ClaudeSettingsView: View {
         let review = latestReview(client: "claude-desktop")
         let pending = state.pendingClaudeDesktop?.kind.isReviewerChange == true
         let ready = desktop?.gatewayReady == true && state.claudeDesktopStatusError == nil
-        let applyNeeded = ready && !desktopConnectionMatches
+        let profile = desktopProfile
+        let applyNeeded = ready && !profile.matches
         let canEdit = canChange && !custom && ready
         let detail: String
         if pending { detail = "Saving the Claude Desktop reviewer…" }
@@ -173,6 +185,7 @@ struct ClaudeSettingsView: View {
         else if applyNeeded { detail = "Saved in Switch. Apply the setting and restart Claude Desktop to use it." }
         else if needsModel { detail = "Switch will ask before adding GLM-5.3-Flash to your Desktop models." }
         else if !desktopEnabled { detail = "Uses the generated profile’s default review settings." }
+        else if profile.standaloneOnly && review?.isError != true { detail = standaloneDetail }
         else { detail = reviewDetail(review) ?? "Reviewer configured in the applied profile." }
 
         return reviewerRow(

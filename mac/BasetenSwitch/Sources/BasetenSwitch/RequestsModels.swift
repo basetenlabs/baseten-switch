@@ -131,6 +131,60 @@ struct RequestClassification: Decodable, Equatable, Sendable {
     }
 }
 
+struct RequestAutoModeReview: Decodable, Equatable, Sendable {
+    enum Reason: String, Decodable, Sendable {
+        case missingScript = "missing_script"
+        case insufficientContext = "insufficient_context"
+        case dependencyPending = "dependency_pending"
+        case priorDenial = "prior_denial"
+        case policyViolation = "policy_violation"
+        case destructiveAction = "destructive_action"
+        case sensitiveData = "sensitive_data"
+        case outsideScope = "outside_scope"
+        case securityRisk = "security_risk"
+        case reviewerUnavailable = "reviewer_unavailable"
+        case invalidReview = "invalid_review"
+        case retryNotRequested = "retry_not_requested"
+        case previousDenial = "previous_denial"
+    }
+
+    struct Decision: Decodable, Hashable, Sendable {
+        enum Tool: String, Decodable, Sendable {
+            case read = "Read"
+            case bash = "Bash"
+            case other = "Other"
+        }
+
+        enum Verdict: String, Decodable, Sendable {
+            case allow, deny
+        }
+
+        let tool: Tool
+        let decision: Verdict
+        let reason: Reason?
+    }
+
+    let decisions: [Decision]
+
+    private enum CodingKeys: String, CodingKey {
+        case model, decisions
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        guard try values.decode(String.self, forKey: .model) == claudeReviewerPreset else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .model, in: values, debugDescription: "Unknown Auto mode reviewer")
+        }
+        decisions = try values.decode([Decision].self, forKey: .decisions)
+        guard (1...64).contains(decisions.count),
+              decisions.allSatisfy({ ($0.decision == .deny) == ($0.reason != nil) }) else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .decisions, in: values, debugDescription: "Invalid Auto mode decisions")
+        }
+    }
+}
+
 struct RequestItem: Decodable, Equatable, Identifiable, Sendable {
     var eventID: String
     var completedAt: Date
@@ -146,6 +200,7 @@ struct RequestItem: Decodable, Equatable, Identifiable, Sendable {
     var fallback: RequestFallback?
     var primary: RequestPrimaryAttempt?
     var requestClassification: RequestClassification?
+    var autoModeReview: RequestAutoModeReview?
 
     var id: String { eventID }
 
@@ -181,6 +236,7 @@ struct RequestItem: Decodable, Equatable, Identifiable, Sendable {
         case fallback
         case primary
         case requestClassification = "request_classification"
+        case autoModeReview = "auto_mode_review"
     }
 
     init(
@@ -197,7 +253,8 @@ struct RequestItem: Decodable, Equatable, Identifiable, Sendable {
         subagent: Bool,
         fallback: RequestFallback?,
         primary: RequestPrimaryAttempt? = nil,
-        requestClassification: RequestClassification? = nil
+        requestClassification: RequestClassification? = nil,
+        autoModeReview: RequestAutoModeReview? = nil
     ) {
         self.eventID = eventID
         self.completedAt = completedAt
@@ -213,6 +270,7 @@ struct RequestItem: Decodable, Equatable, Identifiable, Sendable {
         self.fallback = fallback
         self.primary = primary
         self.requestClassification = requestClassification
+        self.autoModeReview = autoModeReview
     }
 
     init(from decoder: Decoder) throws {
@@ -249,6 +307,9 @@ struct RequestItem: Decodable, Equatable, Identifiable, Sendable {
         requestClassification = try? values.decode(
             RequestClassification.self,
             forKey: .requestClassification)
+        autoModeReview = try? values.decode(
+            RequestAutoModeReview.self,
+            forKey: .autoModeReview)
     }
 }
 
