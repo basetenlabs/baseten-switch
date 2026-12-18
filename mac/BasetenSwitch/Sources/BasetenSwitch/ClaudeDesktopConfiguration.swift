@@ -29,15 +29,14 @@ struct ClaudeDesktopConnectionSettings: Equatable, Sendable {
     let apiKey: String
     let authScheme: String
     let autoModeReviewer: ClaudeDesktopAutoModeReviewer?
-    let serverReviewEligible: Bool
+    var serverReviewEligible: Bool { autoModeReviewer?.model == claudeReviewerPreset }
 
     init(baseURL: String, apiKey: String, authScheme: String = "bearer",
-         autoModeReviewer: ClaudeDesktopAutoModeReviewer? = nil, offersGLM54: Bool = false) {
+         autoModeReviewer: ClaudeDesktopAutoModeReviewer? = nil) {
         self.baseURL = baseURL
         self.apiKey = apiKey
         self.authScheme = authScheme
         self.autoModeReviewer = autoModeReviewer
-        self.serverReviewEligible = offersGLM54 && autoModeReviewer?.model == claudeReviewerPreset
     }
 
     // An older Switch CLI has no server preference. Preserve standalone review in that case.
@@ -65,7 +64,7 @@ struct ClaudeDesktopConnectionSettings: Equatable, Sendable {
         ]
         if let autoModeReviewer {
             settings.removeValue(forKey: "autoModeEnabled")
-            // Desktop has one profile for the entire picker. Other models still need their standalone reviewer.
+            // Keep the standalone reviewer for clients that send separate checks.
             settings["autoModeClassifierModel"] = autoModeReviewer.modelID
             settings["inferenceGatewayAutoModeServerChecks"] = serverReviewPreference(appVersion: appVersion) == true
         }

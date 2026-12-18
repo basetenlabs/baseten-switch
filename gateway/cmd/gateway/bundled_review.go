@@ -25,7 +25,7 @@ func bundledClient(c resolvedClientConfig) bool {
 
 func (at *upstreamAttempt) enableBundledReview(h http.Header, body []byte) {
 	if at.kind != "messages" || at.route != "baseten" || !at.normalizeAnthropicUsage ||
-		at.translate || at.modelForCost != "zai-org/GLM-5.4" {
+		at.translate || at.modelForCost == "" {
 		return
 	}
 	var request struct {

@@ -183,7 +183,7 @@ final class ClaudeDesktopSetupTests: XCTestCase {
     }
 
     @MainActor
-    func testServerReviewRequiresSupportedDesktopFlashAndGLM54InPicker() async throws {
+    func testServerReviewRequiresSupportedDesktopAndFlashIndependentlyOfMainModel() async throws {
         let app = SetupApplication()
         func apply(_ version: String, _ connection: ClaudeDesktopConnectionSettings) async throws -> [String: Any] {
             app.version = version
@@ -218,10 +218,12 @@ final class ClaudeDesktopSetupTests: XCTestCase {
         XCTAssertEqual(reloaded.phase, .ready)
         app.version = version
 
-        let other = try status(models: [claudeReviewerPreset, glm + "-other"], reviewer: claudeReviewerPreset,
+        let other = try status(models: [claudeReviewerPreset, "example/other"], reviewer: claudeReviewerPreset,
                                serverReview: true).connectionSettings
         reloaded.load(connection: other)
-        XCTAssertEqual(reloaded.phase, .ready)
+        XCTAssertEqual(reloaded.phase, .configured)
+        let otherProfile = try await apply(version, other)
+        XCTAssertEqual(otherProfile["inferenceGatewayAutoModeServerChecks"] as? Bool, true)
         let custom = try status(models: ["example/reviewer", glm], reviewer: "example/reviewer", serverReview: true).connectionSettings
         let oldStatus = try status(models: mixed, reviewer: claudeReviewerPreset)
         XCTAssertFalse(ClaudeDesktopMutation.reviewer(true).isConfirmed(by: oldStatus))
@@ -232,7 +234,7 @@ final class ClaudeDesktopSetupTests: XCTestCase {
         XCTAssertNil(oldCLI.serverReviewPreference(appVersion: version))
         XCTAssertEqual(standaloneOnly.serverReviewPreference(appVersion: version), false)
         for (appVersion, desired) in [
-            ("18.57950.1", enabled), ("19.9903.1", enabled), (version, other), (version, custom),
+            ("18.57950.1", enabled), ("19.9903.1", enabled), (version, custom),
             (version, oldCLI), (version, standaloneOnly),
         ] {
             let standalone = try await apply(appVersion, desired)

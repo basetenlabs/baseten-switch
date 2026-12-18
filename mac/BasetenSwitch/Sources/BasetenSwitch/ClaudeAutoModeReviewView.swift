@@ -27,7 +27,7 @@ struct ClaudeSettingsView: View {
     private var canChange: Bool { !isPreview && state.canMutateClaudeDesktop }
     private var codeEnabled: Bool { code?.model == claudeReviewerPreset }
     private var desktopEnabled: Bool { desktop?.autoModeReviewer?.model == claudeReviewerPreset }
-    private let standaloneDetail = "Using standalone review. Turn this off and back on to enable server review for GLM-5.4."
+    private let standaloneDetail = "Using standalone review. Turn this off and back on to enable server review on supported Baseten requests."
 
     var body: some View {
         ScrollViewReader { scroll in
@@ -141,7 +141,7 @@ struct ClaudeSettingsView: View {
         if !code.connected { return "Reconnect Claude Code to use the saved reviewer." }
         if !code.routingEnabled { return "Turn on Routing Overrides to use the saved reviewer." }
         if code.standaloneOnly && code.settingsPending {
-            return "Syncing these settings will enable server review for GLM-5.4."
+            return "Syncing these settings will enable server review on supported Baseten requests."
         }
         if code.settingsPending { return "Claude Code settings need to be synchronized." }
         if !codeEnabled { return "Uses Claude Code’s configured review settings." }

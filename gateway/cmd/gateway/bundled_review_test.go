@@ -27,7 +27,10 @@ func TestBundledReviewThroughGateway(t *testing.T) {
 		{"existing standalone opt-in", reviewer, mainModel, false, true, false, false},
 		{"custom reviewer", "example/Other", mainModel, true, true, false, false},
 		{"client off", "", mainModel, true, true, false, false},
-		{"other model", reviewer, "example/Other", true, true, false, false},
+		{"other model", reviewer, "example/Other", true, true, false, true},
+		{"other model unavailable reviewer", reviewer, "example/Other", true, true, true, true},
+		{"same main and reviewer", reviewer, reviewer, true, true, false, true},
+		{"same main and reviewer unavailable", reviewer, reviewer, true, true, true, true},
 		{"no beta", reviewer, mainModel, true, false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -48,14 +51,11 @@ func TestBundledReviewThroughGateway(t *testing.T) {
 					return
 				}
 				w.Header().Set("Content-Type", "application/json")
-				switch input.Model {
-				case tc.model:
+				switch {
+				case input.Model == tc.model && len(input.Safeguards) == 1:
 					mains.Add(1)
-					if len(input.Safeguards) != 1 {
-						t.Error("lost safeguards")
-					}
 					_, _ = io.WriteString(w, bundledMessage)
-				case reviewer:
+				case input.Model == reviewer:
 					reviews.Add(1)
 					if len(input.Safeguards) != 0 {
 						t.Error("recursive review")
@@ -176,6 +176,17 @@ func TestBundledClientIsolation(t *testing.T) {
 	}
 	at.route = "baseten"
 	at.normalizeAnthropicUsage = true
+	for _, other := range []upstreamAttempt{
+		{kind: "messages", route: "baseten", normalizeAnthropicUsage: true},
+		{kind: "messages", route: "baseten", modelForCost: "example/Other", translate: true},
+		{kind: "responses", route: "baseten", modelForCost: "example/Other", normalizeAnthropicUsage: true},
+	} {
+		other.headers = make(http.Header)
+		other.enableBundledReview(h, []byte(flashOriginal))
+		if len(other.bundledRequest) != 0 {
+			t.Fatal("unsupported request entered server review")
+		}
+	}
 	at.enableBundledReview(h, []byte(`{"safeguards":[{"type":"other"}]}`))
 	if len(at.bundledRequest) > 0 {
 		t.Fatal("unrequested safety check")

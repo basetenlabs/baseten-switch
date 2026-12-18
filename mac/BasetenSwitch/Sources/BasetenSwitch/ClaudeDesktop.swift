@@ -84,8 +84,7 @@ struct ClaudeDesktopStatus: Equatable, Sendable {
 
     var connectionSettings: ClaudeDesktopConnectionSettings {
         ClaudeDesktopConnectionSettings(
-            baseURL: baseURL, apiKey: Self.placeholderKey, autoModeReviewer: autoModeReviewer,
-            offersGLM54: modelPicker.enabled && modelPicker.models.contains { $0.slug == "zai-org/GLM-5.4" })
+            baseURL: baseURL, apiKey: Self.placeholderKey, autoModeReviewer: autoModeReviewer)
     }
 
     var enableReviewer: ClaudeDesktopMutation {
