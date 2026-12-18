@@ -21,7 +21,7 @@ func ValidReviewReason(reason string) bool {
 	switch reason {
 	case "missing_script", "insufficient_context", "dependency_pending", "prior_denial",
 		"policy_violation", "destructive_action", "sensitive_data", "outside_scope",
-		"security_risk", "reviewer_unavailable", "invalid_review", "retry_not_requested", "previous_denial":
+		"security_risk", "reviewer_unavailable", "invalid_review", "retry_not_requested", "previous_denial", "pending_read":
 		return true
 	}
 	return false

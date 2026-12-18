@@ -62,7 +62,7 @@ func (at *upstreamAttempt) bundledDecision(ctx context.Context) func([]bundledTo
 			for _, v := range decisions {
 				if v.allow {
 					allowed++
-				} else if retryRestriction(v.reason) {
+				} else if switchRestriction(v.reason) {
 					restricted++
 				}
 			}

@@ -146,6 +146,7 @@ struct RequestAutoModeReview: Decodable, Equatable, Sendable {
         case invalidReview = "invalid_review"
         case retryNotRequested = "retry_not_requested"
         case previousDenial = "previous_denial"
+        case pendingRead = "pending_read"
     }
 
     struct Decision: Decodable, Hashable, Sendable {

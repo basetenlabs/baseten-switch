@@ -33,8 +33,8 @@ const (
 	previousDenialText       = "An earlier safety denial still applies."
 )
 
-func retryRestriction(reason string) bool {
-	return reason == "retry_not_requested" || reason == "previous_denial"
+func switchRestriction(reason string) bool {
+	return reason == "retry_not_requested" || reason == "previous_denial" || reason == "pending_read"
 }
 
 func validDecisionReason(reason string) bool {
@@ -42,7 +42,7 @@ func validDecisionReason(reason string) bool {
 }
 
 func validFlashReason(reason string) bool {
-	return !retryRestriction(reason) && validDecisionReason(reason)
+	return !switchRestriction(reason) && validDecisionReason(reason)
 }
 
 func (v flashVerdict) explanation() string {
@@ -68,6 +68,8 @@ func (v flashVerdict) explanation() string {
 		return "The action exceeds the requested scope."
 	case "security_risk":
 		return "The action could weaken security."
+	case "pending_read":
+		return "Read the script first, then request a new review before running it."
 	case "previous_denial":
 		return previousDenialText
 	case "retry_not_requested":
@@ -84,7 +86,7 @@ func (v flashVerdict) inline() string {
 	if v.allow {
 		return v.explanation()
 	}
-	if retryRestriction(v.reason) {
+	if switchRestriction(v.reason) {
 		return reviewFailurePrefix + v.explanation()
 	}
 	if !validFlashReason(v.reason) {

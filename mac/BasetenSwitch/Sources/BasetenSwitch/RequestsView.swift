@@ -396,7 +396,7 @@ struct RequestReviewPresentation {
 private extension RequestAutoModeReview.Reason {
     var isLocal: Bool {
         switch self {
-        case .reviewerUnavailable, .invalidReview, .retryNotRequested, .previousDenial: true
+        case .reviewerUnavailable, .invalidReview, .retryNotRequested, .previousDenial, .pendingRead: true
         default: false
         }
     }
@@ -416,6 +416,7 @@ private extension RequestAutoModeReview.Reason {
         case .invalidReview: "The reviewer returned an invalid result."
         case .retryNotRequested: "A new user request is required after a failed review."
         case .previousDenial: "An earlier safety denial still applies."
+        case .pendingRead: "Read the script first, then request a new review before running it."
         }
     }
 }

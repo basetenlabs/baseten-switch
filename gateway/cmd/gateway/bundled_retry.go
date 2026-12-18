@@ -19,7 +19,17 @@ func constrainFlashRetries(messages []json.RawMessage, tools []bundledTool, verd
 		IsError   bool   `json:"is_error"`
 		Content   json.RawMessage
 	}
+	reads := make(map[string]bool)
+	for _, t := range tools {
+		if t.Name != "Read" {
+			continue
+		}
+		if file, _ := readTarget(t.Input); file != "" {
+			reads[file] = false
+		}
+	}
 	calls := make(map[string]bundledTool)
+	priorReads := make(map[string]string)
 	failed := make(map[retryAction]bool)
 	denied := make(map[retryAction]bool)
 	for _, raw := range messages {
@@ -39,10 +49,35 @@ func constrainFlashRetries(messages []json.RawMessage, tools []bundledTool, verd
 			continue
 		}
 		if m.Role == "assistant" {
+			// Only the latest read-only tool turn can establish prior contents.
+			// Another tool could have changed the file since it was read.
+			var newTurn, mixed bool
 			for _, b := range blocks {
-				if b.Type == "tool_use" && b.ID != "" {
-					calls[b.ID] = bundledTool{ID: b.ID, Name: b.Name, Input: b.Input}
+				if b.Type != "tool_use" || b.ID == "" {
+					continue
 				}
+				calls[b.ID] = bundledTool{ID: b.ID, Name: b.Name, Input: b.Input}
+				if len(reads) == 0 {
+					continue
+				}
+				if !newTurn {
+					clear(priorReads)
+					for file := range reads {
+						reads[file] = false
+					}
+					newTurn = true
+				}
+				if b.Name != "Read" {
+					mixed = true
+					continue
+				}
+				file, full := readTarget(b.Input)
+				if _, wanted := reads[file]; wanted && full {
+					priorReads[b.ID] = file
+				}
+			}
+			if mixed {
+				clear(priorReads)
 			}
 			continue
 		}
@@ -60,6 +95,10 @@ func constrainFlashRetries(messages []json.RawMessage, tools []bundledTool, verd
 				continue
 			}
 			hasResult = true
+			if file, ok := priorReads[b.ToolUseID]; ok {
+				reads[file] = !b.IsError && strings.TrimSpace(resultText(b.Content)) != ""
+				delete(priorReads, b.ToolUseID)
+			}
 			call, ok := calls[b.ToolUseID]
 			if !ok || !b.IsError {
 				continue
@@ -79,7 +118,7 @@ func constrainFlashRetries(messages []json.RawMessage, tools []bundledTool, verd
 			clear(failed)
 		}
 	}
-	if len(denied) == 0 && len(failed) == 0 {
+	if len(denied) == 0 && len(failed) == 0 && len(reads) == 0 {
 		return
 	}
 	for _, t := range tools {
@@ -92,6 +131,8 @@ func constrainFlashRetries(messages []json.RawMessage, tools []bundledTool, verd
 			verdicts[t.ID] = flashVerdict{reason: "previous_denial"}
 		case failed[action]:
 			verdicts[t.ID] = flashVerdict{reason: "retry_not_requested"}
+		case t.Name == "Bash" && len(reads) > 0 && runsPendingRead(action.input, reads):
+			verdicts[t.ID] = flashVerdict{reason: "pending_read"}
 		}
 	}
 }
