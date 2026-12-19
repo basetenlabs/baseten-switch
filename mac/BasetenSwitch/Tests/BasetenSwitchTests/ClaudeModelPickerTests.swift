@@ -236,7 +236,7 @@ private actor PickerPreviewFailureRunner: CLIRunning {
         let data = try! JSONSerialization.data(withJSONObject: [
             "ok": false,
             "error": [
-                "code": ClaudeModelPickerContextMinimumFailure.code,
+                "code": ClaudeModelPickerEligibilityFailure.contextCode,
                 "message": "Choose a model with at least 200000 tokens.",
                 "retryable": false,
             ],
@@ -269,7 +269,7 @@ private actor PickerMutationContextFailureRunner: CLIRunning {
             "applied": false,
             "reconciliation_required": false,
             "error": [
-                "code": ClaudeModelPickerContextMinimumFailure.code,
+                "code": ClaudeModelPickerEligibilityFailure.contextCode,
                 "message": "Choose a model with at least 200000 tokens.",
                 "retryable": false,
             ],
@@ -443,6 +443,24 @@ private final class PickerLoginItemService: LoginItemServicing {
 }
 
 final class ClaudeModelPickerTests: XCTestCase {
+    func testBlockedSyncAllowsEditsOnlyForVerifiedRows() throws {
+        let result = pickerDiagnosticsResult(userFileSync: "blocked")
+        let data = Data(result.standardOutput.utf8)
+        var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        func permitsEdits() throws -> Bool {
+            let json = try JSONSerialization.data(withJSONObject: fields)
+            let diagnostics = try XCTUnwrap(
+                ClaudeModelPickerDiagnostics(json: String(decoding: json, as: UTF8.self)))
+            return diagnostics.permitsRowEdits
+        }
+
+        XCTAssertFalse(try permitsEdits())
+        fields["can_preserve_rows"] = true
+        XCTAssertTrue(try permitsEdits())
+        fields["replacement_mode"] = "blocked"
+        XCTAssertFalse(try permitsEdits())
+    }
+
     func testClientStatusDecodesOrderedAliasOnlyPickerProjection() throws {
         let client = try XCTUnwrap(ClientStatus(dict: [
             "name": "claude-code",

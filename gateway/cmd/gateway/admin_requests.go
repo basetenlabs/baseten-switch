@@ -40,6 +40,7 @@ type adminRequestRow struct {
 	Fallback              telemetry.FallbackV1               `json:"fallback"`
 	Primary               *telemetry.PrimaryV1               `json:"primary,omitempty"`
 	RequestClassification *telemetry.RequestClassificationV1 `json:"request_classification,omitempty"`
+	AutoModeReview        *telemetry.AutoModeReviewV1        `json:"auto_mode_review,omitempty"`
 }
 
 type adminRequestsCoverage struct {
@@ -185,6 +186,7 @@ func projectAdminRequest(event telemetry.EventV1) adminRequestRow {
 		Subagent:             event.Subagent,
 		Fallback:             event.Fallback,
 		Primary:              clonePrimaryV1(event.Primary),
+		AutoModeReview:       event.AutoModeReview.ValidatedCopy(),
 		RequestClassification: cloneRequestClassificationV1(
 			event.RequestClassification,
 		),

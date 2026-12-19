@@ -455,3 +455,56 @@ func TestModelsDevExcludesDeprecatedAndUnsupportedFastProfiles(t *testing.T) {
 		}
 	}
 }
+
+func TestSupplementReevaluationKeepsSnapshotPricesImmutable(t *testing.T) {
+	supplement, err := parseOfficialPricingSupplement(officialPricingSupplementJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := ModelRecord{
+		Provider: ProviderAnthropic, CanonicalModelID: "claude-fable-5",
+		Prices: map[ExecutionProfile]PriceProfile{
+			ProfileStandard: {Profile: ProfileStandard, RatePresenceKnown: true},
+		},
+	}
+	at := time.Date(2026, time.July, 26, 12, 0, 0, 0, time.UTC)
+	updated := reevaluateOfficialPricingSupplement(record, supplement, at)
+	if !updated.Prices[ProfileStandard].RatePresence.CacheWrite1h {
+		t.Fatal("expected the active supplement on the returned record")
+	}
+	if record.Prices[ProfileStandard].RatePresence.CacheWrite1h {
+		t.Fatal("price lookup changed the shared snapshot")
+	}
+}
+
+func TestConcurrentSnapshotPriceReads(t *testing.T) {
+	supplement, err := parseOfficialPricingSupplement(officialPricingSupplementJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := ModelRecord{
+		Provider: ProviderAnthropic, CanonicalModelID: "claude-fable-5",
+		Prices: map[ExecutionProfile]PriceProfile{
+			ProfileStandard: {Profile: ProfileStandard, RatePresenceKnown: true},
+		},
+	}
+	snapshot := &Snapshot{
+		officialPricingSupplement: supplement,
+		providerCatalogs: map[string]providerCatalog{
+			record.Provider: {models: map[string]ModelRecord{record.CanonicalModelID: record}},
+		},
+	}
+	t.Run("catalog", func(t *testing.T) {
+		t.Parallel()
+		for range 20 {
+			snapshot.Models(record.Provider)
+		}
+	})
+	t.Run("quote", func(t *testing.T) {
+		t.Parallel()
+		for range 20 {
+			snapshot.Model(record.Provider, record.CanonicalModelID)
+			snapshot.QuoteProfile(record.Provider, record.CanonicalModelID, ProfileStandard)
+		}
+	})
+}

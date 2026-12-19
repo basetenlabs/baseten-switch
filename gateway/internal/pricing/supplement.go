@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/url"
 	"strconv"
@@ -319,7 +320,7 @@ func activeOfficialSupplementEntry(
 
 // reevaluateOfficialPricingSupplement updates only supplement-owned dimensions
 // against the supplied instant, then fills any newly active missing dimensions.
-// The caller owns the record copy. Upstream-owned values always remain intact.
+// Snapshot readers share the original price map. Keep their updates local.
 func reevaluateOfficialPricingSupplement(
 	record ModelRecord,
 	supplement officialPricingSupplement,
@@ -328,6 +329,7 @@ func reevaluateOfficialPricingSupplement(
 	if len(supplement.entries) == 0 || effectiveAt.IsZero() {
 		return record
 	}
+	record.Prices = maps.Clone(record.Prices)
 	for profile, price := range record.Prices {
 		if !price.RatePresenceKnown {
 			continue

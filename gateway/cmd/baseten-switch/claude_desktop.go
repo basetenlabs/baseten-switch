@@ -219,16 +219,10 @@ func runClaudeDesktop(args []string, out, errOut io.Writer) int {
 			return failMutation(opts, out, mutationResultForSpec(spec, opts.OperationID, path, exactConfigHash(raw)), "invalid_model", err.Error(), false, 1)
 		}
 		if desktopPickerIndex(picker.Models, preview.Alias) < 0 {
-			picker.Models = append(picker.Models, config.ModelPickerModel{Alias: preview.Alias})
-		}
-		proposedAliases := copyPickerAliases(client.ModelAliases)
-		proposedAliases[preview.Alias] = preview.Slug
-		if err := preflightClaudePickerContext(&picker, proposedAliases); err != nil {
-			code := "config_validation_failed"
-			if isPickerContextMinimum(err) {
-				code = claudePickerContextMinimumErrorCode
+			if err := preflightClaudePickerAddition(preview.Slug); err != nil {
+				return failMutation(opts, out, mutationResultForSpec(spec, opts.OperationID, path, exactConfigHash(raw)), pickerPreflightErrorCode(err), err.Error(), false, 1)
 			}
-			return failMutation(opts, out, mutationResultForSpec(spec, opts.OperationID, path, exactConfigHash(raw)), code, err.Error(), false, 1)
+			picker.Models = append(picker.Models, config.ModelPickerModel{Alias: preview.Alias})
 		}
 		if opts.DryRun {
 			_ = json.NewEncoder(out).Encode(preview)
@@ -269,7 +263,7 @@ func runClaudeDesktop(args []string, out, errOut io.Writer) int {
 			}
 		}
 		if reviewer {
-			return config.SetClientAutoModeClassifierModel(previewPath, config.ClaudeDesktopClientName, model)
+			return config.SetClientAutoModeReviewer(previewPath, config.ClaudeDesktopClientName, model, model == config.ClaudeAutoModeReviewerPreset)
 		}
 		return nil
 	}
@@ -334,8 +328,9 @@ type claudeDesktopStatus struct {
 }
 
 type desktopAutoModeClassifier struct {
-	Model   string `json:"model"`
-	ModelID string `json:"model_id"`
+	ServerReview bool   `json:"server_review"`
+	Model        string `json:"model"`
+	ModelID      string `json:"model_id"`
 }
 
 type desktopModelDiscoveryEvidence struct {
@@ -387,8 +382,9 @@ func readClaudeDesktopStatus(path string) (claudeDesktopStatus, error) {
 			}
 			status.Connection.AutoMode = true
 			status.Connection.AutoModeClassifier = &desktopAutoModeClassifier{
-				Model:   client.AutoModeClassifierModel,
-				ModelID: gateway.DesktopModelID(client.DesktopAutoModeClassifierAlias(), client.AutoModeClassifierModel),
+				ServerReview: client.AutoModeServerReview,
+				Model:        client.AutoModeClassifierModel,
+				ModelID:      gateway.DesktopModelID(client.DesktopAutoModeClassifierAlias(), client.AutoModeClassifierModel),
 			}
 		}
 		if client.ModelPicker != nil {

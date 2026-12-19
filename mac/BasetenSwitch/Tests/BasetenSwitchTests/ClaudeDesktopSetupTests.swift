@@ -64,7 +64,8 @@ final class ClaudeDesktopSetupTests: XCTestCase {
             username: "test-user")
     }
 
-    private func status(discovery: [String: Any]? = nil, runtime: String = "ready") throws
+    private func status(discovery: [String: Any]? = nil, runtime: String = "ready",
+                        models: [String] = [], reviewer: String? = nil, serverReview: Bool? = nil) throws
         -> ClaudeDesktopStatus
     {
         var object: [String: Any] = [
@@ -74,7 +75,9 @@ final class ClaudeDesktopSetupTests: XCTestCase {
                 "api_key": "baseten-switch-local", "auth_scheme": "bearer",
                 "model_discovery": true, "auto_mode": false,
             ],
-            "model_picker": ["enabled": true, "models": []],
+            "model_picker": ["enabled": true, "models": models.enumerated().map { index, slug in
+                ["alias": "claude-baseten-model-\(index)", "slug": slug, "label": slug, "description": "Example"]
+            }],
             "runtime": [
                 "state": runtime, "currently_bound": runtime == "ready",
                 "desired_matches_active": runtime == "ready",
@@ -85,6 +88,14 @@ final class ClaudeDesktopSetupTests: XCTestCase {
                 "last_request": NSNull(),
             ],
         ]
+        if let reviewer {
+            var connection = try XCTUnwrap(object["connection"] as? [String: Any])
+            connection["auto_mode"] = true
+            var classifier: [String: Any] = ["model": reviewer, "model_id": "claude-baseten-model-0"]
+            classifier["server_review"] = serverReview
+            connection["auto_mode_classifier"] = classifier
+            object["connection"] = connection
+        }
         if let discovery { object["model_discovery"] = discovery }
         let data = try JSONSerialization.data(withJSONObject: object)
         return try XCTUnwrap(ClaudeDesktopStatus(json: String(decoding: data, as: UTF8.self)))
@@ -169,6 +180,75 @@ final class ClaudeDesktopSetupTests: XCTestCase {
         setup.load(connection: connection)
         XCTAssertEqual(setup.phase, .ready)
         XCTAssertTrue(app.events.isEmpty)
+    }
+
+    @MainActor
+    func testServerReviewRequiresSupportedDesktopAndFlashIndependentlyOfMainModel() async throws {
+        let app = SetupApplication()
+        func apply(_ version: String, _ connection: ClaudeDesktopConnectionSettings) async throws -> [String: Any] {
+            app.version = version
+            let setup = ClaudeDesktopSetup(store: store(), application: app)
+            setup.prepare(connection: connection)
+            guard case .confirming = setup.phase else {
+                XCTFail("Expected a restart confirmation on \(version)")
+                return [:]
+            }
+            await setup.connect()
+            let meta = try XCTUnwrap(JSONSerialization.jsonObject(
+                with: Data(contentsOf: library.appendingPathComponent("_meta.json"))) as? [String: Any])
+            let id = try XCTUnwrap(meta["appliedId"] as? String)
+            let saved = try Data(contentsOf: library.appendingPathComponent("\(id).json"))
+            XCTAssertEqual(saved, try connection.configurationData(appVersion: version))
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: saved) as? [String: Any])
+        }
+
+        let version = "19.39161.1"
+        let glm = "zai-org/GLM-5.4"
+        let mixed = [claudeReviewerPreset, "example/other", glm]
+        let enabled = try status(models: mixed, reviewer: claudeReviewerPreset, serverReview: true).connectionSettings
+        let profile = try await apply(version, enabled)
+        XCTAssertEqual(profile["inferenceGatewayAutoModeServerChecks"] as? Bool, true)
+        XCTAssertEqual(profile["autoModeClassifierModel"] as? String, "claude-baseten-model-0")
+        XCTAssertNil(profile["autoModeEnabled"])
+        let reloaded = ClaudeDesktopSetup(store: store(), application: app)
+        reloaded.load(connection: enabled)
+        XCTAssertEqual(reloaded.phase, .configured)
+        app.version = "19.9903.1"
+        reloaded.load(connection: enabled)
+        XCTAssertEqual(reloaded.phase, .ready)
+        app.version = version
+
+        let other = try status(models: [claudeReviewerPreset, "example/other"], reviewer: claudeReviewerPreset,
+                               serverReview: true).connectionSettings
+        reloaded.load(connection: other)
+        XCTAssertEqual(reloaded.phase, .configured)
+        let otherProfile = try await apply(version, other)
+        XCTAssertEqual(otherProfile["inferenceGatewayAutoModeServerChecks"] as? Bool, true)
+        let custom = try status(models: ["example/reviewer", glm], reviewer: "example/reviewer", serverReview: true).connectionSettings
+        let oldStatus = try status(models: mixed, reviewer: claudeReviewerPreset)
+        XCTAssertFalse(ClaudeDesktopMutation.reviewer(true).isConfirmed(by: oldStatus))
+        let oldCLI = oldStatus.connectionSettings
+        let legacy = try status(models: mixed, reviewer: claudeReviewerPreset, serverReview: false)
+        XCTAssertFalse(ClaudeDesktopMutation.reviewer(true).isConfirmed(by: legacy))
+        let standaloneOnly = legacy.connectionSettings
+        XCTAssertNil(oldCLI.serverReviewPreference(appVersion: version))
+        XCTAssertEqual(standaloneOnly.serverReviewPreference(appVersion: version), false)
+        for (appVersion, desired) in [
+            ("18.57950.1", enabled), ("19.9903.1", enabled), (version, custom),
+            (version, oldCLI), (version, standaloneOnly),
+        ] {
+            let standalone = try await apply(appVersion, desired)
+            XCTAssertEqual(standalone["inferenceGatewayAutoModeServerChecks"] as? Bool, false)
+            XCTAssertEqual(standalone["autoModeClassifierModel"] as? String, "claude-baseten-model-0")
+        }
+        reloaded.load(connection: enabled)
+        XCTAssertEqual(reloaded.phase, .ready)
+        let disabled = try status(models: mixed).connectionSettings
+        XCTAssertEqual(disabled, connection)
+        let off = try await apply(version, disabled)
+        XCTAssertEqual(off["autoModeEnabled"] as? Bool, false)
+        XCTAssertNil(off["autoModeClassifierModel"])
+        XCTAssertNil(off["inferenceGatewayAutoModeServerChecks"])
     }
 
     @MainActor

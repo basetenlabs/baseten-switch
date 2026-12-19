@@ -132,6 +132,7 @@ private actor DesktopFixture: CLIRunning, AdminStatusReading, ModelCatalogReadin
                 connection["auto_mode"] = true
                 connection["auto_mode_classifier"] = [
                     "model": claudeReviewerPreset, "model_id": "claude-baseten-model-123",
+                    "server_review": true,
                 ]
                 object["connection"] = connection
             }
@@ -142,7 +143,7 @@ private actor DesktopFixture: CLIRunning, AdminStatusReading, ModelCatalogReadin
                 return result([
                     "ok": false,
                     "error": [
-                        "code": ClaudeModelPickerContextMinimumFailure.code,
+                        "code": ClaudeModelPickerEligibilityFailure.contextCode,
                         "message": "This model has a known context limit below 200K tokens. Choose a model with at least 200K tokens.",
                         "retryable": false,
                     ],
@@ -242,6 +243,19 @@ private actor DesktopFixture: CLIRunning, AdminStatusReading, ModelCatalogReadin
 }
 
 final class ClaudeDesktopTests: XCTestCase {
+    func testLegacyReviewerHintRequiresExplicitStandaloneStatus() throws {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        for preference: Bool? in [nil, false, true] {
+            var code: [String: Any] = [
+                "model": claudeReviewerPreset, "connected": true, "routing_enabled": true, "settings_pending": false,
+            ]
+            code["server_review"] = preference
+            let status = try decoder.decode(ClaudeCodeReviewerStatus.self, from: Data(desktopJSON(code).utf8))
+            XCTAssertEqual(status.standaloneOnly, preference == false)
+        }
+    }
+
     func testDesktopRemainsDiscoverableBeforeConfigurationWithoutDuplicates() throws {
         XCTAssertEqual(discoverableClientNames([]), ["claude-desktop"])
         let code = try XCTUnwrap(ClientStatus(dict: ["name": "claude-code"]))

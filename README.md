@@ -69,6 +69,12 @@ the app from the current Homebrew package.
 The app and CLI update the same configuration. You can use either interface
 without maintaining separate state.
 
+Switch uses the [Baseten model catalog](https://docs.baseten.co/inference/model-apis/overview)
+to check for text input, text output, and tool calling. The pickers hide new
+choices that explicitly lack one of these capabilities. Models that also
+accept screenshots remain eligible. Missing capability information leaves
+a model visible. Refreshing the catalog keeps your existing selections.
+
 ## Pi
 
 Install the direct Baseten provider for
@@ -82,7 +88,10 @@ pi --provider baseten --model <model-slug>
 ```
 
 `pi install` reads the visible model catalog through the Baseten CLI and adds
-only the direct `baseten` provider to Pi. It joins exact model IDs with the
+only the direct `baseten` provider to Pi. It uses the environment API key to
+check capabilities with Baseten, preserving Pi's saved default and explicitly
+selected cycling models. If that lookup fails, the installer keeps the full
+visible list. It also joins exact model IDs with the
 public [models.dev](https://models.dev/) catalog for reasoning and text/image
 input capabilities. Models without an exact capability match use conservative
 defaults and are reported during installation. The API key remains in the
@@ -116,6 +125,21 @@ To opt in, connect Claude Code and turn on Routing Overrides. Open
 **Clients → Claude** and enable **Claude Code** under **Auto mode review**.
 Start a new Claude Code session after turning the reviewer on or off.
 The CLI also supports `baseten-switch claude reviewer on|off|status`.
+
+Supported Claude clients can request a review as part of a Baseten
+Messages response. You can change the main model while keeping
+GLM-5.3-Flash as the reviewer. The main model must support the request
+and return tool calls for review.
+
+Switch streams the initial text and holds tool calls until the whole batch
+has a verdict. If the response has no review, Switch asks GLM-5.3-Flash
+to evaluate the proposed actions. This adds a separate Baseten inference
+call for each batch of tools.
+
+Existing standalone reviewer selections stay in place after an upgrade.
+To opt in to server review, turn the reviewer off and back on for that
+client, or run its `reviewer on` command again. Clients that send
+separate checks keep their existing review routes.
 
 New installations also append the configured Baseten rows to Claude Code's
 `/model` picker. Claude continues to own and update its native model choices.
@@ -170,7 +194,7 @@ separately. If Claude has not connected, finish its startup prompts and choose
 **Check again**.
 
 Switch supports automatic setup with or without the reviewer on Claude Desktop
-**18.35363.2**, **18.57950.1**, and **19.9903.1**. On **2.42304.0**, **3.6556.1**,
+**18.35363.2**, **18.57950.1**, **19.9903.1**, and **19.39161.1**. On **2.42304.0**, **3.6556.1**,
 and **3.6556.2**, automatic setup requires the reviewer to be off. For other
 versions, use the manual guide. Switch preserves unrelated local configurations
 and refuses automatic changes when Claude has managed preferences or
@@ -201,6 +225,10 @@ Desktop. You can also import a fresh Switch configuration file manually.
 From the CLI, use `baseten-switch claude-desktop reviewer on --add-model`
 to add the model if needed. If it is already listed, `reviewer on` is enough.
 Use `baseten-switch claude-desktop reviewer off` to disable review.
+
+Desktop **19.39161.1** can request server review with the selected
+Baseten model in the Code tab. Earlier supported Desktop versions
+use standalone checks.
 
 Each selected model has a stable, opaque discovery ID, with its model name shown
 separately. Removing a model prevents new requests using either its discovery ID
@@ -337,10 +365,11 @@ enabled environment fallback.
 
 ### Why are Auto mode checks failing?
 
-Open **Requests** and look for an Auto check. A successful coding request
-does not mean its permission check succeeded. If you see no check for an
-action, Claude may have handled it locally or Switch may have rejected
-the request before forwarding it. Check the error in Claude as well.
+Open **Requests** and look for the review on the main model request or a
+separate **Auto check**. A successful coding request can include a denied
+tool call. If the main request failed before the model proposed an action,
+check the model and its settings first. Claude can also handle some actions
+locally. Check the tool result in Claude as well.
 
 - **Native Claude Code checks** require credentials accepted by Anthropic.
   Run `baseten-switch doctor`. If it reports disabled attribution, run
@@ -350,8 +379,15 @@ the request before forwarding it. Check the error in Claude as well.
   session or apply the latest Desktop profile and restart Desktop. Switch
   rejects recognized Desktop checks from an outdated reviewer selection.
 
-If a review fails, check the tool result in Claude before trying again.
-A failed review is not approval to run the action.
+If Claude proposes reading and running the same script together, Switch
+can block the run even when Flash approves it. Look for **Switch flagged
+Bash** in Requests. Ask Claude to read the script first, then propose
+running it in a separate step. The new proposal still needs review.
+
+If the reviewer was unavailable or returned an invalid result, the checked
+action stays blocked. Ask Claude to try again when the reviewer is working.
+A new proposal needs a fresh verdict. An earlier safety denial for the same
+action still applies when it appears in the conversation history.
 
 ## Upgrade
 

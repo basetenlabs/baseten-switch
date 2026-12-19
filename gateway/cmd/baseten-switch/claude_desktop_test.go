@@ -460,7 +460,7 @@ func TestClaudeDesktopReviewerUsesJournalAndPreservesOtherSettings(t *testing.T)
 			t.Fatal(err)
 		}
 		client := desktopConfigClient(file)
-		if (client.AutoModeClassifierModel == config.ClaudeAutoModeReviewerPreset) != enabled || (!enabled && client.AutoModeClassifierModel != "") {
+		if client.AutoModeServerReview != enabled || (client.AutoModeClassifierModel == config.ClaudeAutoModeReviewerPreset) != enabled || (!enabled && client.AutoModeClassifierModel != "") {
 			t.Fatalf("enabled=%t: wrong saved reviewer %q", enabled, client.AutoModeClassifierModel)
 		}
 		code, _ := json.Marshal(file.Clients[0])
@@ -507,7 +507,7 @@ func TestClaudeDesktopReviewerConfirmedAddIsOneOrderedChange(t *testing.T) {
 	rows := desktop.ModelPicker.Models
 	if len(rows) != 3 || rows[0].Alias != "claude-baseten-main" || rows[1].Alias != "claude-baseten-second" ||
 		desktop.ModelAliases[rows[2].Alias] != config.ClaudeAutoModeReviewerPreset ||
-		desktop.AutoModeClassifierModel != config.ClaudeAutoModeReviewerPreset {
+		!desktop.AutoModeServerReview || desktop.AutoModeClassifierModel != config.ClaudeAutoModeReviewerPreset {
 		t.Fatalf("expected reviewer appended after the original rows: %v", rows)
 	}
 	if replay := desktopSuccess(t, args...); replay.RequestFingerprint != result.RequestFingerprint {
@@ -523,7 +523,7 @@ func TestClaudeDesktopReviewerConfirmedAddIsOneOrderedChange(t *testing.T) {
 	}
 	desktopSuccess(t, "reviewer", "off")
 	off := desktopConfigClient(load())
-	if off.AutoModeClassifierModel != "" || len(off.ModelPicker.Models) != 3 || off.ModelPicker.Models[2].Alias != rows[2].Alias {
+	if off.AutoModeServerReview || off.AutoModeClassifierModel != "" || len(off.ModelPicker.Models) != 3 || off.ModelPicker.Models[2].Alias != rows[2].Alias {
 		t.Fatal("turning review off must leave the model in place")
 	}
 	desktopSuccess(t, "models", "remove", rows[2].Alias)
@@ -554,7 +554,7 @@ func TestClaudeDesktopReviewerReusesOneSavedAlias(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(s.ModelPicker.Models) != 1 || s.ModelPicker.Models[0].Alias != "claude-baseten-first" ||
-		s.Connection.AutoModeClassifier == nil || s.Connection.AutoModeClassifier.ModelID != gateway.DesktopModelID("claude-baseten-first", config.ClaudeAutoModeReviewerPreset) {
+		s.Connection.AutoModeClassifier == nil || !s.Connection.AutoModeClassifier.ServerReview || s.Connection.AutoModeClassifier.ModelID != gateway.DesktopModelID("claude-baseten-first", config.ClaudeAutoModeReviewerPreset) {
 		t.Fatal("expected the first saved alias to be advertised and used for review")
 	}
 }
@@ -597,7 +597,7 @@ func TestClaudeDesktopReviewerRejectsMissingSelectionCustomPolicyAndStaleEdits(t
 	desktopSuccess(t, "models", "add", config.ClaudeAutoModeReviewerPreset)
 	assertRejected("stale_config_hash", "reviewer", "on", "--if-config-hash", "sha256:"+strings.Repeat("0", 64))
 	desktopSuccess(t, "models", "add", "example/custom-reviewer")
-	if err := config.SetClientAutoModeClassifierModel(env.cfgPath, config.ClaudeDesktopClientName, "example/custom-reviewer"); err != nil {
+	if err := config.SetClientAutoModeReviewer(env.cfgPath, config.ClaudeDesktopClientName, "example/custom-reviewer", false); err != nil {
 		t.Fatal(err)
 	}
 	assertRejected("custom_reviewer_configured", "reviewer", "on")
@@ -621,5 +621,22 @@ func TestClaudeDesktopReviewerRequiresSetupAndRejectsInvalidArguments(t *testing
 		if rc != 2 {
 			t.Fatalf("invalid arguments accepted: %q: %d %s", args, rc, body)
 		}
+	}
+}
+
+func TestClaudeDesktopAutomaticAddRejectsCodingIncompatible(t *testing.T) {
+	env := newSubagentTestEnv(t, true)
+	if err := config.SetupClaudeDesktop(env.cfgPath, "127.0.0.1:45274"); err != nil {
+		t.Fatal(err)
+	}
+	stubPickerCatalog(t, claudePickerCatalogModel{Slug: config.ClaudeAutoModeReviewerPreset, ContextTokens: 200_000, CodingIncompatible: true})
+	before, _ := os.ReadFile(env.cfgPath)
+	rc, body := desktopCommand(t, "reviewer", "on", "--add-model", "--json")
+	if rc != 1 || !strings.Contains(body, claudePickerCodingIncompatibleErrorCode) {
+		t.Fatalf("automatic add accepted: %d %s", rc, body)
+	}
+	after, _ := os.ReadFile(env.cfgPath)
+	if !bytes.Equal(before, after) {
+		t.Fatal("rejected automatic addition changed configuration")
 	}
 }

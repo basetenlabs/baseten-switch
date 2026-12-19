@@ -108,7 +108,8 @@ final class ClaudeDesktopSetup: ObservableObject {
         loadedConnection = connection
         switch phase {
         case .ready, .configured:
-            phase = store.isConfigured(connection: connection) ? .configured : .ready
+            let version = connection.serverReviewEligible ? application.installation()?.version : nil
+            phase = store.isConfigured(connection: connection, appVersion: version) ? .configured : .ready
         default: break
         }
     }
@@ -132,7 +133,7 @@ final class ClaudeDesktopSetup: ObservableObject {
 
     func cancelRestart() {
         guard case .confirming(let request) = phase else { return }
-        phase = store.isConfigured(connection: request.connection) ? .configured : .ready
+        phase = store.isConfigured(connection: request.connection, appVersion: request.installation.version) ? .configured : .ready
     }
 
     func connect() async {

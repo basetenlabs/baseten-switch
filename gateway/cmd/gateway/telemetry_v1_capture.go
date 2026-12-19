@@ -43,6 +43,8 @@ type telemetryRequestCaptureV1 struct {
 	nativeQuote              pricing.Quote
 	nativeQuoteCapturedAt    time.Time
 	requestClassification    *telemetry.RequestClassificationV1
+	// Populated only on the serving attempt after an in-response review.
+	autoModeReview *telemetry.AutoModeReviewV1
 }
 
 // telemetryAttemptCaptureV1 is immutable attempt-start state. A fallback
@@ -380,6 +382,7 @@ func (request telemetryRequestCaptureV1) event(
 		ResponsesCompatibility: cloneResponsesCompatibilityV1(
 			completion.responsesCompatibility,
 		),
+		AutoModeReview: request.autoModeReview.ValidatedCopy(),
 		RequestClassification: cloneRequestClassificationV1(
 			request.requestClassification,
 		),

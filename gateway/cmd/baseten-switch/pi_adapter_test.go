@@ -47,7 +47,7 @@ func (f *fakePiCapabilities) Enrich(
 	return f.result, f.err
 }
 
-func (f *fakePiCatalog) Models(context.Context) ([]piProviderModel, error) {
+func (f *fakePiCatalog) Models(context.Context, map[string]bool) ([]piProviderModel, error) {
 	f.calls++
 	return f.models, f.err
 }
@@ -360,7 +360,7 @@ func TestBasetenCLICatalogSourceUsesMachineReadableListCommand(t *testing.T) {
 			return []byte(`{"items":[{"name":"example/model","display_name":"Example","context_length":128000,"cost_per_million_input_tokens":"0.10","cost_per_million_output_tokens":0.5}]}`), nil
 		},
 	}
-	models, err := source.Models(context.Background())
+	models, err := source.Models(context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -381,7 +381,7 @@ func TestParsePiModelCatalogValidatesAndSortsModels(t *testing.T) {
 		{"name":"z/model","display_name":"","context_length":64000,"cost_per_million_input_tokens":0,"cost_per_million_output_tokens":"1.25"},
 		{"name":"a/model","display_name":"A Model","context_length":128000,"cost_per_million_input_tokens":0.2,"cost_per_million_output_tokens":0.8}
 	]}`)
-	models, err := parsePiModelCatalog(raw)
+	models, err := parsePiModelCatalog(raw, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -405,7 +405,7 @@ func TestParsePiModelCatalogValidatesAndSortsModels(t *testing.T) {
 		]}`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := parsePiModelCatalog([]byte(body)); err == nil {
+			if _, err := parsePiModelCatalog([]byte(body), nil); err == nil {
 				t.Fatal("expected error")
 			}
 		})

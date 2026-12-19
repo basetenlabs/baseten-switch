@@ -43,6 +43,7 @@ type claudePickerStatus struct {
 	Enabled                   bool   `json:"enabled"`
 	Configuration             string `json:"configuration"`
 	UserFileSync              string `json:"user_file_sync"`
+	CanPreserveRows           bool   `json:"can_preserve_rows,omitempty"`
 	KnownPolicy               string `json:"known_policy"`
 	AllowlistPolicy           string `json:"allowlist_policy"`
 	ManagedPolicy             string `json:"managed_policy"`
@@ -90,6 +91,20 @@ type claudePickerAliasAmbiguity struct {
 
 type pickerManualResolutionError struct{ message string }
 
+const claudePickerCodingIncompatibleErrorCode = "model_coding_incompatible"
+
+var errPickerCodingIncompatible = errors.New("model does not support coding")
+
+func pickerPreflightErrorCode(err error) string {
+	if errors.Is(err, errPickerCodingIncompatible) {
+		return claudePickerCodingIncompatibleErrorCode
+	}
+	if isPickerContextMinimum(err) {
+		return claudePickerContextMinimumErrorCode
+	}
+	return "config_validation_failed"
+}
+
 type pickerContextMinimumError struct {
 	slug   string
 	tokens int64
@@ -115,8 +130,9 @@ type claudePickerCatalogResponse struct {
 }
 
 type claudePickerCatalogModel struct {
-	Slug          string `json:"slug"`
-	ContextTokens int64  `json:"context_tokens"`
+	Slug               string `json:"slug"`
+	ContextTokens      int64  `json:"context_tokens"`
+	CodingIncompatible bool   `json:"coding_incompatible,omitempty"`
 }
 
 func (e *pickerManualResolutionError) Error() string { return e.message }
@@ -205,7 +221,7 @@ func claudePickerRows(
 	picker *config.ModelPicker,
 	aliases map[string]string,
 	contextTokens map[string]int64,
-	preservedOneMillionAliases map[string]bool,
+	ownedRows map[string]map[string]any,
 ) ([]any, error) {
 	if picker == nil || !picker.Enabled {
 		return nil, nil
@@ -227,16 +243,19 @@ func claudePickerRows(
 		// exact-model values are conservative. A nil map means the trusted
 		// projection is unavailable, so retain a still-owned prior suffix.
 		knownTokens, known := contextTokens[slug]
-		if contextTokens != nil && known && knownTokens > 0 &&
-			knownTokens < claudeStandardContextTokens {
-			return nil, &pickerContextMinimumError{
-				slug: slug, tokens: knownTokens,
+		prior := ownedRows[model.Alias]
+		if err := validateClaudePickerContext(slug, knownTokens); err != nil {
+			// An edit can carry an installed row forward unchanged. Never
+			// construct a new row or change its context for a short model.
+			if prior == nil || prior["label"] != label {
+				return nil, err
 			}
+			rows = append(rows, prior)
+			continue
 		}
-		useOneMillion := contextTokens != nil && known &&
-			knownTokens >= claudeOneMillionContextTokens
-		if contextTokens == nil && preservedOneMillionAliases[model.Alias] {
-			useOneMillion = true
+		useOneMillion := known && knownTokens >= claudeOneMillionContextTokens
+		if contextTokens == nil {
+			_, useOneMillion = normalizeClaudePickerModelID(rowModel(prior))
 		}
 		if useOneMillion {
 			modelID += claudeOneMillionContextSuffix
@@ -249,12 +268,41 @@ func claudePickerRows(
 	return rows, nil
 }
 
-func copyPickerAliases(aliases map[string]string) map[string]string {
-	copy := make(map[string]string, len(aliases))
-	for alias, slug := range aliases {
-		copy[alias] = slug
+func validateClaudePickerContext(slug string, tokens int64) error {
+	if tokens > 0 && tokens < claudeStandardContextTokens {
+		return &pickerContextMinimumError{slug: slug, tokens: tokens}
 	}
-	return copy
+	return nil
+}
+
+// Only the new selection must satisfy current capabilities. A saved row
+// remains manageable when a later catalog marks it incompatible.
+func preflightClaudePickerAddition(slug string) error {
+	response, err := fetchClaudePickerCatalog(envDefault("BASETEN_SWITCH_ADMIN_ADDR", gateway.DefaultAdminAddr))
+	if err != nil {
+		return nil
+	}
+	for _, rows := range [][]claudePickerCatalogModel{response.ContextLimits, response.Models} {
+		for _, row := range rows {
+			if row.Slug == slug && row.CodingIncompatible {
+				return errPickerCodingIncompatible
+			}
+		}
+	}
+	for _, row := range response.contextRows() {
+		if row.Slug == slug {
+			return validateClaudePickerContext(slug, row.ContextTokens)
+		}
+	}
+	return nil
+}
+
+func (response claudePickerCatalogResponse) contextRows() []claudePickerCatalogModel {
+	// Older gateways only returned limits on the account rows.
+	if response.ContextLimits == nil && response.State == "ready" {
+		return response.Models
+	}
+	return response.ContextLimits
 }
 
 func preflightClaudePickerContext(
@@ -270,16 +318,7 @@ func preflightClaudePickerContext(
 		// [1m] row separately when the whole projection is unavailable.
 		return nil
 	}
-	models := response.ContextLimits
-	if models == nil {
-		if response.State != "ready" {
-			return nil
-		}
-		// Compatibility with a running gateway that predates the complete
-		// exact-context projection. Its live account rows are still trusted,
-		// but cannot prove anything about configured models absent from them.
-		models = response.Models
-	}
+	models := response.contextRows()
 	contextTokens := make(map[string]int64, len(models))
 	for _, model := range models {
 		if model.Slug != "" {
@@ -311,10 +350,10 @@ func desiredPickerHasOneMillionAlias(rows []any, alias string) bool {
 	return false
 }
 
-func ownedOneMillionPickerAliases(
+func ownedPickerRows(
 	root map[string]any,
 	backup *claudeModelPickerBackup,
-) map[string]bool {
+) map[string]map[string]any {
 	if backup == nil || backup.WrittenPickerFingerprint == "" {
 		return nil
 	}
@@ -327,17 +366,12 @@ func ownedOneMillionPickerAliases(
 		!anchoredRowsEqual(rows, backup.WrittenRows, backup.WrittenAnchor) {
 		return nil
 	}
-	preserved := map[string]bool{}
-	for _, raw := range backup.WrittenRows {
-		var row map[string]any
-		if json.Unmarshal(raw, &row) != nil {
-			return nil
-		}
-		modelID, _ := row["model"].(string)
-		if alias, oneMillion := normalizeClaudePickerModelID(modelID); oneMillion {
-			if alias != "" {
-				preserved[alias] = true
-			}
+	preserved := make(map[string]map[string]any, len(backup.WrittenRows))
+	for i := range backup.WrittenRows {
+		row := rows[backup.WrittenAnchor+i]
+		alias, _ := normalizeClaudePickerModelID(rowModel(row))
+		if alias != "" {
+			preserved[alias], _ = row.(map[string]any)
 		}
 	}
 	return preserved
@@ -661,7 +695,17 @@ func restorePickerBackupPreimage(path string, pre pickerBackupPreimage) error {
 	return atomicWriteFile(path, pre.raw, pre.mode)
 }
 
-func (a *claudeAdapter) syncModelPicker(requireVersion bool, allowReplacementConversion ...bool) error {
+type pickerSyncOptions struct {
+	requireVersion    bool
+	allowConversion   bool
+	preserveInstalled bool
+}
+
+func (a *claudeAdapter) syncModelPicker(requireVersion bool) error {
+	return a.syncPickerSettings(pickerSyncOptions{requireVersion: requireVersion})
+}
+
+func (a *claudeAdapter) syncPickerSettings(opts pickerSyncOptions) error {
 	projection, err := func() (pickerConfigProjection, error) {
 		configLock, lockErr := acquireConfigMutationLock(a.configPath)
 		if lockErr != nil {
@@ -718,7 +762,7 @@ func (a *claudeAdapter) syncModelPicker(requireVersion bool, allowReplacementCon
 	if current, _, readErr := readExactConfig(a.configPath); readErr != nil || !bytes.Equal(current, projection.raw) {
 		return fmt.Errorf("picker config changed before settings lock acquisition; retry sync")
 	}
-	if a.modelPickerEnabled() && requireVersion {
+	if a.modelPickerEnabled() && opts.requireVersion {
 		if err := checkClaudeModelPickerVersion(); err != nil {
 			return err
 		}
@@ -757,17 +801,15 @@ func (a *claudeAdapter) syncModelPicker(requireVersion bool, allowReplacementCon
 		}
 		recordClaudeBackupFile(bak, snap)
 	}
-	desired, err := claudePickerRows(
-		a.modelPicker,
-		a.modelAliases,
-		projection.contextTokens,
-		ownedOneMillionPickerAliases(root, bak.ModelPicker),
-	)
+	var owned map[string]map[string]any
+	if opts.preserveInstalled || projection.contextTokens == nil {
+		owned = ownedPickerRows(root, bak.ModelPicker)
+	}
+	desired, err := claudePickerRows(a.modelPicker, a.modelAliases, projection.contextTokens, owned)
 	if err != nil {
 		return fmt.Errorf("project Claude model picker: %w", err)
 	}
-	allowConversion := len(allowReplacementConversion) > 0 && allowReplacementConversion[0]
-	pickerBackup, changed, err := installModelPickerWithOptions(root, desired, bak.ModelPicker, allowConversion)
+	pickerBackup, changed, err := installModelPickerWithOptions(root, desired, bak.ModelPicker, opts.allowConversion)
 	if err != nil {
 		return err
 	}
@@ -882,7 +924,7 @@ func (a *claudeAdapter) picker(args []string, stdout io.Writer) int {
 			fmt.Fprintf(a.out, "claude picker sync: %v\n", casErr)
 			return 1
 		}
-		if err := a.syncModelPicker(true, opts.ConvertPickerReplacement); err != nil {
+		if err := a.syncPickerSettings(pickerSyncOptions{requireVersion: true, allowConversion: opts.ConvertPickerReplacement}); err != nil {
 			if opts.JSON {
 				outcome := "settings_sync_failed"
 				if isPickerManualResolution(err) {
@@ -1014,16 +1056,23 @@ func (a *claudeAdapter) currentPickerStatus() (claudePickerStatus, error) {
 		}
 		if status.Enabled && status.UserFileSync != "blocked" && bak != nil && bak.ModelPicker != nil && bak.ModelPicker.WrittenPickerFingerprint != "" {
 			contextTokens := a.activePickerContextTokens()
-			desired, projectionErr := claudePickerRows(
-				a.modelPicker,
-				a.modelAliases,
-				contextTokens,
-				ownedOneMillionPickerAliases(root, bak.ModelPicker),
-			)
+			owned := ownedPickerRows(root, bak.ModelPicker)
+			desired, projectionErr := claudePickerRows(a.modelPicker, a.modelAliases, contextTokens, owned)
 			if projectionErr != nil {
 				status.UserFileSync = "blocked"
 				status.Message = projectionErr.Error()
 				return status, nil
+			}
+			// A full sync still requires a supported context for every row.
+			// Edits can retain verified rows that no longer meet that minimum.
+			for _, model := range a.modelPicker.Models {
+				slug := a.modelAliases[model.Alias]
+				if err := validateClaudePickerContext(slug, contextTokens[slug]); err != nil {
+					status.UserFileSync = "blocked"
+					status.Message = err.Error()
+					status.CanPreserveRows = true
+					return status, nil
+				}
 			}
 			savedAlias, savedOneMillion := normalizeClaudePickerModelID(
 				status.SavedModel,
@@ -1148,12 +1197,9 @@ func (a *claudeAdapter) mutatePickerConfig(args []string, opts mutationOptions, 
 		proposed.Enabled = true
 		if err := preflightClaudePickerContext(
 			&proposed,
-			copyPickerAliases(a.modelAliases),
+			a.modelAliases,
 		); err != nil {
-			code := "config_validation_failed"
-			if isPickerContextMinimum(err) {
-				code = claudePickerContextMinimumErrorCode
-			}
+			code := pickerPreflightErrorCode(err)
 			return failMutation(opts, stdout, mutationResult{
 				Operation: operation, Client: a.clientName,
 				Key: "model_picker", ConfigPath: a.configPath,
@@ -1195,22 +1241,13 @@ func (a *claudeAdapter) mutatePickerConfig(args []string, opts mutationOptions, 
 			fmt.Fprintf(a.out, "claude picker add preview: %v\n", err)
 			return 1
 		}
-		proposed := p
-		proposed.Enabled = true
-		proposed.Models = append(
-			proposed.Models,
-			config.ModelPickerModel{Alias: preview.Alias},
-		)
-		proposedAliases := copyPickerAliases(a.modelAliases)
-		proposedAliases[preview.Alias] = preview.Slug
-		if err := preflightClaudePickerContext(
-			&proposed,
-			proposedAliases,
-		); err != nil {
-			code := "config_validation_failed"
-			if isPickerContextMinimum(err) {
-				code = claudePickerContextMinimumErrorCode
-			}
+		if pickerModelIndex(p.Models, preview.Alias) >= 0 {
+			err = fmt.Errorf("model picker alias %q is duplicated", preview.Alias)
+		} else {
+			err = preflightClaudePickerAddition(preview.Slug)
+		}
+		if err != nil {
+			code := pickerPreflightErrorCode(err)
 			return failMutation(opts, stdout, mutationResult{
 				Operation: operation, RequestedTarget: args[1],
 				Client: a.clientName, Key: "model_picker",
@@ -1286,15 +1323,14 @@ func (a *claudeAdapter) mutatePickerConfig(args []string, opts mutationOptions, 
 		requestedTarget += " via " + opts.PickerAlias
 	}
 	if (verb == "enable" || verb == "add" || verb == "move") && p.Enabled {
-		proposedAliases := copyPickerAliases(a.modelAliases)
-		for alias, slug := range aliasesToAdd {
-			proposedAliases[alias] = slug
+		var err error
+		if verb == "add" {
+			err = preflightClaudePickerAddition(args[1])
+		} else {
+			err = preflightClaudePickerContext(&p, a.modelAliases)
 		}
-		if err := preflightClaudePickerContext(&p, proposedAliases); err != nil {
-			code := "config_validation_failed"
-			if isPickerContextMinimum(err) {
-				code = claudePickerContextMinimumErrorCode
-			}
+		if err != nil {
+			code := pickerPreflightErrorCode(err)
 			return failMutation(opts, stdout, mutationResult{
 				Operation: operation, RequestedTarget: requestedTarget,
 				Client: a.clientName, Key: "model_picker",
@@ -1359,7 +1395,11 @@ func (a *claudeAdapter) mutatePickerConfig(args []string, opts mutationOptions, 
 		if err := a.syncModelPicker(false); err != nil {
 			return emitPickerSettingsFailure(opts, stdout, a.out, result, verb, err)
 		}
-	} else if err := a.syncModelPicker(true, opts.ConvertPickerReplacement); err != nil {
+	} else if err := a.syncPickerSettings(pickerSyncOptions{
+		requireVersion:    true,
+		allowConversion:   opts.ConvertPickerReplacement,
+		preserveInstalled: verb == "add" || verb == "remove",
+	}); err != nil {
 		return emitPickerSettingsFailure(opts, stdout, a.out, result, verb, err)
 	}
 	return emitPickerJournalResult(opts, stdout, a.out, result, 0)

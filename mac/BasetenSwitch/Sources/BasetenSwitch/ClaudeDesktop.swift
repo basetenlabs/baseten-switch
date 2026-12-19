@@ -57,7 +57,8 @@ struct ClaudeDesktopStatus: Equatable, Sendable {
             guard let reviewer = connection["auto_mode_classifier"] as? [String: Any],
                   let model = reviewer["model"] as? String,
                   let modelID = reviewer["model_id"] as? String,
-                  let parsed = ClaudeDesktopAutoModeReviewer(model: model, modelID: modelID),
+                  let parsed = ClaudeDesktopAutoModeReviewer(
+                    model: model, modelID: modelID, serverReview: reviewer["server_review"] as? Bool),
                   modelPicker.models.contains(where: { $0.slug == model })
             else { return nil }
             autoModeReviewer = parsed
@@ -214,6 +215,7 @@ enum ClaudeDesktopMutation: Equatable, Sendable {
         case .setup: return true
         case .reviewer(true), .addModelAndEnableReviewer:
             return status.autoModeReviewer?.model == claudeReviewerPreset
+                && status.autoModeReviewer?.serverReview == true
         case .reviewer(false):
             return status.autoModeReviewer == nil
         case .add(let slug, let alias):
@@ -1086,7 +1088,7 @@ struct ClaudeDesktopView: View {
 
     private func exportConfiguration() {
         guard !isPreview, let connectionSettings,
-            let data = try? connectionSettings.configurationData()
+            let data = try? connectionSettings.configurationData(appVersion: SystemClaudeDesktopApplication().installation()?.version)
         else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.json]

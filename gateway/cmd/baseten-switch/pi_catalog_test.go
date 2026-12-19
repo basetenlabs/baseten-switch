@@ -2,10 +2,14 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -122,6 +126,105 @@ func TestModelsDevPiCapabilitySourceRejectsInvalidCatalog(t *testing.T) {
 		[]piProviderModel{{ID: "example/model"}},
 	); err == nil {
 		t.Fatal("expected invalid catalog error")
+	}
+}
+
+type piCatalogTransport func(*http.Request) (*http.Response, error)
+
+func (f piCatalogTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestPiInstallFiltersOnlyNewIncompatibleChoices(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   []string
+	}{
+		{"exact ids", 200, `{"data":[
+			{"id":"example/action","supported_features":[]},
+			{"id":"example/video","output_modalities":["video"]},
+			{"id":"example/chat","input_modalities":["image","text"],"supported_features":["tools"]},
+			{"id":"example/saved","supported_features":[]},
+			{"id":"example/cycle","supported_features":[]},
+			{"id":"example/other","supported_features":["tools"]}
+		]}`, []string{"example/chat", "example/cycle", "example/missing", "example/saved", "other/action"}},
+		{"redirect", 302, "", nil},
+		{"missing metadata", 200, `{"data":[{"id":"example/action"}]}`, nil},
+		{"invalid", 200, "invalid", nil},
+		{"unavailable", 503, "", nil},
+		{"empty after filtering", 200, `{"data":[{"id":"example/action","supported_features":[]}]}`, []string{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "settings.json")
+			const settings = `{"defaultProvider":"baseten","defaultModel":"example/saved","enabledModels":["baseten/example/cycle:high","baseten/*"]}`
+			if err := os.WriteFile(path, []byte(settings), 0600); err != nil {
+				t.Fatal(err)
+			}
+			all := []string{"example/action", "example/chat", "example/cycle", "example/missing", "example/saved", "example/video", "other/action"}
+			if tc.want != nil && len(tc.want) == 0 {
+				all = all[:1]
+			}
+			catalog := basetenCLICatalogSource{
+				find:    func() (string, error) { return "/usr/local/bin/baseten", nil },
+				version: func(string) string { return "baseten 0.3.0" },
+				run: func(context.Context, string, ...string) ([]byte, error) {
+					var items []map[string]any
+					for _, id := range all {
+						item := map[string]any{"name": id}
+						if tc.name != "exact ids" || id != "example/video" {
+							item["context_length"] = 128000
+							item["cost_per_million_input_tokens"] = 1
+							item["cost_per_million_output_tokens"] = 2
+						}
+						items = append(items, item)
+					}
+					return json.Marshal(map[string]any{"items": items})
+				},
+			}
+			store := &fakePiStore{}
+			deps := piTestDependencies(catalog, store, map[string]string{"BASETEN_API_KEY": "example-value", "PI_CODING_AGENT_DIR": dir})
+			calls := 0
+			deps.codingTransport = piCatalogTransport(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if r.Method != "GET" || r.URL.String() != piProviderBaseURL+"/models" || r.Header.Get("Authorization") != "Api-Key example-value" {
+					t.Fatal("unexpected catalog request")
+				}
+				header := make(http.Header)
+				header.Set("Location", "https://example.invalid/redirect")
+				return &http.Response{StatusCode: tc.status, Header: header, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+			})
+			var stderr strings.Builder
+			rc := runPi(context.Background(), []string{"install"}, deps, io.Discard, &stderr)
+			if data, err := os.ReadFile(path); err != nil || string(data) != settings {
+				t.Fatal("saved settings changed")
+			}
+			if calls != 1 || strings.Contains(stderr.String(), "example-value") {
+				t.Fatal("unexpected catalog credentials or retry")
+			}
+			if tc.want != nil && len(tc.want) == 0 {
+				if rc != 1 || len(store.installRequests) != 0 {
+					t.Fatal("empty catalog changed provider")
+				}
+				return
+			}
+			if rc != 0 || len(store.installRequests) != 1 {
+				t.Fatalf("install failed: %s", stderr.String())
+			}
+			var got []string
+			for _, model := range store.installRequests[0].Provider.Models {
+				got = append(got, model.ID)
+			}
+			want := tc.want
+			if want == nil {
+				want = all
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("models %v, want %v", got, want)
+			}
+		})
 	}
 }
 
