@@ -1720,7 +1720,7 @@ final class BasetenSwitchState: ObservableObject {
             explicitAlias: alias) else {
             if result.timedOut {
                 lastError = "The model picker preview timed out."
-            } else if let failure = ClaudeModelPickerContextMinimumFailure(
+            } else if let failure = ClaudeModelPickerEligibilityFailure(
                 json: result.standardOutput,
                 status: result.status) {
                 lastError = failure.message
@@ -1755,7 +1755,7 @@ final class BasetenSwitchState: ObservableObject {
                 json: result.standardOutput) else {
             if result.timedOut {
                 lastError = "The model picker setup preview timed out."
-            } else if let failure = ClaudeModelPickerContextMinimumFailure(
+            } else if let failure = ClaudeModelPickerEligibilityFailure(
                 json: result.standardOutput,
                 status: result.status) {
                 lastError = failure.message
@@ -1945,7 +1945,7 @@ final class BasetenSwitchState: ObservableObject {
             claudeModelPickerNotice = nil
             if primaryResult.timedOut {
                 lastError = "The Claude Code model picker change timed out and could not be confirmed."
-            } else if let failure = ClaudeModelPickerContextMinimumFailure(
+            } else if let failure = ClaudeModelPickerEligibilityFailure(
                 json: finalResult.standardOutput,
                 status: finalResult.status) {
                 lastError = failure.message
@@ -2045,7 +2045,7 @@ final class BasetenSwitchState: ObservableObject {
             + ["--dry-run", "--json"]
         let result = await executeCLI(arguments, timeout: 10)
         if !result.timedOut,
-           let failure = ClaudeModelPickerContextMinimumFailure(
+           let failure = ClaudeModelPickerEligibilityFailure(
                json: result.standardOutput, status: result.status) {
             lastError = failure.message
             return nil

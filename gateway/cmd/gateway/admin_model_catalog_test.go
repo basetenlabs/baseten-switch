@@ -499,6 +499,52 @@ func TestModelCatalogReasoningProjectionPreservesScopedToggle(t *testing.T) {
 	}
 }
 
+func TestPickerCompatibilityUsesExactCatalogMetadata(t *testing.T) {
+	g, requests, _ := testModelCatalogGateway(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"items":[{"name":"example/action"},{"name":"other/action"},{"name":"example/chat"},{"name":"example/unknown"}],"pagination":{"has_more":false}}`)
+	}), true)
+	if err := g.pricing.ReplaceBasetenCatalog([]byte(`{"data":[
+		{"id":"example/action","input_modalities":["text"],"output_modalities":["text"],"supported_features":[]},
+		{"id":"example/chat","input_modalities":["image","text"],"output_modalities":["text"],"supported_features":["tools"]},
+		{"id":"example/private","output_modalities":["image"]}
+	]}`), "baseten_v1_models", time.Now(), ""); err != nil {
+		t.Fatal(err)
+	}
+
+	recorder, live := modelCatalogRequest(t, g, http.MethodGet, nil)
+	if live.State != "ready" || len(live.Models) != 4 {
+		t.Fatalf("unexpected live catalog: %+v", live)
+	}
+	for _, row := range live.Models {
+		if row.CodingIncompatible != (row.Slug == "example/action") || row.Slug == "example/private" {
+			t.Errorf("incorrect account projection: %+v", row)
+		}
+	}
+	if strings.Contains(recorder.Body.String(), "supported_features") {
+		t.Error("raw capability fields escaped the normalized catalog")
+	}
+	local := httptest.NewRecorder()
+	g.adminServer.Handler.ServeHTTP(local, httptest.NewRequest(http.MethodGet, "/v1/admin/model-catalog?local_only=true", nil))
+	var cached modelCatalogResponse
+	if err := json.Unmarshal(local.Body.Bytes(), &cached); err != nil {
+		t.Fatal(err)
+	}
+	for _, limits := range [][]modelContextLimit{live.ContextLimits, cached.ContextLimits} {
+		blocked := map[string]bool{}
+		for _, limit := range limits {
+			if limit.CodingIncompatible {
+				blocked[limit.Slug] = true
+			}
+		}
+		if len(blocked) != 2 || !blocked["example/action"] || !blocked["example/private"] {
+			t.Fatalf("unexpected local exclusions: %v", blocked)
+		}
+	}
+	if requests.Load() != 1 {
+		t.Fatalf("wanted one account lookup, got %d", requests.Load())
+	}
+}
+
 func TestModelContextLimitsIncludeExactModelsAbsentFromLiveAccountCatalog(t *testing.T) {
 	p := pricing.New()
 	capturedAt := time.Date(2026, time.September, 3, 0, 0, 0, 0, time.UTC)

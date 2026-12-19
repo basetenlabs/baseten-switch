@@ -198,6 +198,8 @@ type ModelRecord struct {
 	Reasoning        *ReasoningCapability                   `json:"reasoning,omitempty"`
 	Modalities       *ModelModalities                       `json:"modalities,omitempty"`
 	Provenance       Provenance                             `json:"provenance"`
+
+	CodingIncompatible bool `json:"coding_incompatible,omitempty"`
 }
 
 type ProviderMetadata struct {
@@ -1041,6 +1043,9 @@ func activeProviderCatalogs(layers map[providerLayerKey]providerCatalog) map[str
 		}
 		if layer.replacesPricing {
 			for id, record := range current.models {
+				// A complete inference catalog replaces both rates and capability
+				// evidence, even when an account model has no matching row.
+				record.CodingIncompatible = false
 				record.Prices = map[ExecutionProfile]PriceProfile{}
 				current.models[id] = record
 			}
@@ -1159,6 +1164,7 @@ func mergeModelRecord(lower, higher ModelRecord) ModelRecord {
 	for profile, price := range higher.Prices {
 		out.Prices[profile] = price
 	}
+	out.CodingIncompatible = lower.CodingIncompatible || higher.CodingIncompatible
 	if higher.Reasoning != nil {
 		capability := cloneReasoningCapability(*higher.Reasoning)
 		out.Reasoning = &capability

@@ -623,3 +623,20 @@ func TestClaudeDesktopReviewerRequiresSetupAndRejectsInvalidArguments(t *testing
 		}
 	}
 }
+
+func TestClaudeDesktopAutomaticAddRejectsCodingIncompatible(t *testing.T) {
+	env := newSubagentTestEnv(t, true)
+	if err := config.SetupClaudeDesktop(env.cfgPath, "127.0.0.1:45274"); err != nil {
+		t.Fatal(err)
+	}
+	stubPickerCatalog(t, claudePickerCatalogModel{Slug: config.ClaudeAutoModeReviewerPreset, ContextTokens: 200_000, CodingIncompatible: true})
+	before, _ := os.ReadFile(env.cfgPath)
+	rc, body := desktopCommand(t, "reviewer", "on", "--add-model", "--json")
+	if rc != 1 || !strings.Contains(body, claudePickerCodingIncompatibleErrorCode) {
+		t.Fatalf("automatic add accepted: %d %s", rc, body)
+	}
+	after, _ := os.ReadFile(env.cfgPath)
+	if !bytes.Equal(before, after) {
+		t.Fatal("rejected automatic addition changed configuration")
+	}
+}

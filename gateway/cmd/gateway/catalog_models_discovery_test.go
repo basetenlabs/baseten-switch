@@ -12,6 +12,53 @@ import (
 	"github.com/basetenlabs/baseten-switch/gateway/internal/pricing"
 )
 
+func TestBasetenPickerDiscoveryPreservesConfiguredAndUnknownModels(t *testing.T) {
+	const catalog = `{"object":"list","data":[
+		{"id":"example/no-tools","supported_features":[]},
+		{"id":"example/saved","supported_features":[]},
+		{"id":"example/vision","input_modalities":["text","image"],"supported_features":["tools"]},
+		{"id":"example/unknown","optional":42},
+		{"id":"example/video","output_modalities":["video"]}
+	]}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("ETag", "original")
+		_, _ = w.Write([]byte(catalog))
+	}))
+	defer server.Close()
+	cfg := testConfig(t, server.URL, server.URL)
+	cfg.OpenAIURL = server.URL
+	g, admin, _ := newGateway(t, cfg)
+	defer admin.Close()
+	for _, route := range []string{"baseten", "openai"} {
+		client := &clientListener{cfg: resolvedClientConfig{
+			ProtocolShape: "openai", Route: route, DefaultModel: "example/saved",
+		}}
+		rec := httptest.NewRecorder()
+		g.forwardModelsGet(client, rec, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: status %d", route, rec.Code)
+		}
+		if route == "openai" {
+			if rec.Body.String() != catalog || rec.Header().Get("ETag") != "original" {
+				t.Fatal("native response changed")
+			}
+			continue
+		}
+		var got struct {
+			Object string
+			Data   []struct {
+				ID       string
+				Optional int
+			}
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || got.Object != "list" ||
+			len(got.Data) != 3 || got.Data[0].ID != "example/saved" || got.Data[1].ID != "example/vision" ||
+			got.Data[2].ID != "example/unknown" || got.Data[2].Optional != 42 || rec.Header().Get("ETag") != "" {
+			t.Fatalf("unexpected discovery: %s", rec.Body.String())
+		}
+	}
+}
+
 func TestCatalogBackedClaudeModelsDiscoveryProjectsOnlyPricedModels(t *testing.T) {
 	var nativeHits atomic.Int32
 	native := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

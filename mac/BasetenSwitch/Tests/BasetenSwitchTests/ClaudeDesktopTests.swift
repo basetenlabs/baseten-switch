@@ -143,7 +143,7 @@ private actor DesktopFixture: CLIRunning, AdminStatusReading, ModelCatalogReadin
                 return result([
                     "ok": false,
                     "error": [
-                        "code": ClaudeModelPickerContextMinimumFailure.code,
+                        "code": ClaudeModelPickerEligibilityFailure.contextCode,
                         "message": "This model has a known context limit below 200K tokens. Choose a model with at least 200K tokens.",
                         "retryable": false,
                     ],

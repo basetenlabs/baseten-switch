@@ -326,8 +326,9 @@ struct ClaudeModelPickerEnablePreview: Equatable, Sendable {
     }
 }
 
-struct ClaudeModelPickerContextMinimumFailure: Equatable, Sendable {
-    static let code = "context_window_below_claude_picker_minimum"
+struct ClaudeModelPickerEligibilityFailure: Equatable, Sendable {
+    static let contextCode = "context_window_below_claude_picker_minimum"
+    static let codingCode = "model_coding_incompatible"
 
     let message: String
 
@@ -338,7 +339,8 @@ struct ClaudeModelPickerContextMinimumFailure: Equatable, Sendable {
               let dict = object as? [String: Any],
               dict["ok"] as? Bool == false,
               let error = dict["error"] as? [String: Any],
-              error["code"] as? String == Self.code,
+              let code = error["code"] as? String,
+              code == Self.contextCode || code == Self.codingCode,
               error["retryable"] as? Bool == false,
               let rawMessage = error["message"] as? String else {
             return nil
@@ -397,6 +399,11 @@ struct ClaudeModelPickerDiagnostics: Equatable, Sendable {
     let enabled: Bool
     let configuration: String
     let userFileSync: String
+    private let canPreserveRows: Bool
+
+    var permitsRowEdits: Bool {
+        replacementMode != "blocked" && (userFileSync != "blocked" || canPreserveRows)
+    }
     let knownPolicy: String
     let allowlistPolicy: String
     let managedPolicy: String
@@ -441,6 +448,7 @@ struct ClaudeModelPickerDiagnostics: Equatable, Sendable {
         self.enabled = enabled
         self.configuration = configuration
         self.userFileSync = userFileSync
+        canPreserveRows = dict["can_preserve_rows"] as? Bool ?? false
         self.knownPolicy = knownPolicy
         self.allowlistPolicy = allowlistPolicy
         self.managedPolicy = managedPolicy
@@ -647,7 +655,9 @@ func projectClaudeModelPicker(
     var seenSlugs = Set<String>()
     let available = liveModels
         .filter { model in
-            !selectedSlugs.contains(model.slug)
+            model.codingEligible
+                && (model.contextTokens <= 0 || model.contextTokens >= 200_000)
+                && !selectedSlugs.contains(model.slug)
                 && seenSlugs.insert(model.slug).inserted
         }
         .sorted { lhs, rhs in
@@ -1215,12 +1225,13 @@ struct ClaudeModelPickerSectionView: View {
         _ row: ClaudeModelPickerRow,
         index: Int
     ) -> some View {
-        ConfiguredModelRowView(
+        let canReorder = state.claudeModelPickerDiagnostics?.userFileSync != "blocked"
+        return ConfiguredModelRowView(
             row: row,
             rowState: configuredRowState,
             canEdit: canEditConfiguredRows,
-            canMoveUp: index > 0,
-            canMoveDown: index < projection.configured.count - 1,
+            canMoveUp: canReorder && index > 0,
+            canMoveDown: canReorder && index < projection.configured.count - 1,
             accessibilityPrefix: "claude-picker",
             moveUp: { moveUp(index: index) },
             moveDown: { moveDown(index: index) },
@@ -1314,9 +1325,7 @@ struct ClaudeModelPickerSectionView: View {
         !isPreview
             && state.canMutateClaudeModelPicker
             && state.pendingClaudeModelPicker == nil
-            && state.claudeModelPickerDiagnostics != nil
-            && state.claudeModelPickerDiagnostics?.userFileSync != "blocked"
-            && state.claudeModelPickerDiagnostics?.replacementMode != "blocked"
+            && state.claudeModelPickerDiagnostics?.permitsRowEdits == true
     }
 
     private var canAddModels: Bool {

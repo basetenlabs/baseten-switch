@@ -329,11 +329,8 @@ func TestPickerReenableRejectsLastKnownSubMinimumWhenLiveCatalogUnavailableBefor
 	}
 }
 
-func TestPickerAddAllowsGenuinelyUnknownContextAndInstallsConservativeRow(t *testing.T) {
-	env := newSubagentTestEnv(t, true)
-	if err := config.SetClientModelPicker(env.cfgPath, "claude-code", &config.ModelPicker{Enabled: true}); err != nil {
-		t.Fatal(err)
-	}
+func stubSupportedClaudePickerVersion(t *testing.T) {
+	t.Helper()
 	bin := filepath.Join(t.TempDir(), "claude")
 	if err := os.WriteFile(bin, []byte("stub"), 0o700); err != nil {
 		t.Fatal(err)
@@ -344,6 +341,14 @@ func TestPickerAddAllowsGenuinelyUnknownContextAndInstallsConservativeRow(t *tes
 	claudePickerCommand = func(context.Context, string, ...string) ([]byte, error) {
 		return []byte("2.1.243"), nil
 	}
+}
+
+func TestPickerAddAllowsGenuinelyUnknownContextAndInstallsConservativeRow(t *testing.T) {
+	env := newSubagentTestEnv(t, true)
+	if err := config.SetClientModelPicker(env.cfgPath, "claude-code", &config.ModelPicker{Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	stubSupportedClaudePickerVersion(t)
 	stubPickerCatalogProjection(
 		t,
 		[]claudePickerCatalogModel{{Slug: "example-org/New_Model-v1"}},
@@ -874,5 +879,183 @@ func TestKnownUnsupportedContextBlocksPickerSync(t *testing.T) {
 		"below Claude's 200000-token model picker minimum",
 	) {
 		t.Fatalf("status = %+v, want blocked actionable diagnostic", status)
+	}
+}
+
+func TestPickerCodingCompatibilityAddPreflight(t *testing.T) {
+	stubSupportedClaudePickerVersion(t)
+	for _, client := range []string{"claude-code", "claude-desktop"} {
+		for _, blocked := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/blocked=%t", client, blocked), func(t *testing.T) {
+				env := newSubagentTestEnv(t, true)
+				if client == "claude-desktop" {
+					if err := config.SetupClaudeDesktop(env.cfgPath, "127.0.0.1:45274"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := config.SetClientModelAliases(env.cfgPath, client, map[string]string{"claude-baseten-saved": "example/saved"}); err != nil {
+					t.Fatal(err)
+				}
+				if err := config.SetClientModelPicker(env.cfgPath, client, &config.ModelPicker{Enabled: true, Models: []config.ModelPickerModel{{Alias: "claude-baseten-saved"}}}); err != nil {
+					t.Fatal(err)
+				}
+				stubPickerCatalogResult(t, "ready", nil, nil)
+				var a *claudeAdapter
+				if client == "claude-code" {
+					var err error
+					a, err = newClaudeAdapterFromEnv()
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				run := func(slug string, dry bool) (int, string) {
+					if client == "claude-desktop" {
+						args := []string{"models", "add", slug, "--json"}
+						if dry {
+							args = append(args, "--dry-run")
+						}
+						return desktopCommand(t, args...)
+					}
+					var out bytes.Buffer
+					rc := a.mutatePickerConfig([]string{"add", slug}, mutationOptions{JSON: true, DryRun: dry}, &out)
+					return rc, out.String()
+				}
+				if client == "claude-code" {
+					if rc, body := run("example/saved", true); rc != 1 || !strings.Contains(body, "config_validation_failed") {
+						t.Fatalf("duplicate preview succeeded: %d %s", rc, body)
+					}
+				}
+				stubPickerCatalogResult(t, "partial",
+					[]claudePickerCatalogModel{{Slug: "example/new", CodingIncompatible: blocked}},
+					[]claudePickerCatalogModel{{Slug: "example/saved", ContextTokens: 1, CodingIncompatible: true}},
+				)
+				before, _ := os.ReadFile(env.cfgPath)
+				for _, dry := range []bool{true, false} {
+					rc, body := run("example/new", dry)
+					if blocked {
+						if rc != 1 || !strings.Contains(body, claudePickerCodingIncompatibleErrorCode) || !strings.Contains(body, "tool calling") {
+							t.Fatalf("dry=%t: %d %s", dry, rc, body)
+						}
+					} else if rc != 0 {
+						t.Fatalf("dry=%t: %d %s", dry, rc, body)
+					}
+					after, _ := os.ReadFile(env.cfgPath)
+					if (blocked || dry) && !bytes.Equal(before, after) {
+						t.Fatal("rejected add or preview wrote configuration")
+					}
+					if !blocked && !dry {
+						file, err := config.Load(env.cfgPath)
+						if err != nil {
+							t.Fatal(err)
+						}
+						picker := claudeConfiguredModelPicker(file, client)
+						if picker == nil || len(picker.Models) != 2 ||
+							picker.Models[0].Alias != "claude-baseten-saved" || picker.Models[1].Alias != "claude-baseten-new" {
+							t.Fatalf("saved or added row lost: %+v", picker)
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestPickerCodingCompatibilityCatalogFallbacks(t *testing.T) {
+	old := fetchClaudePickerCatalog
+	t.Cleanup(func() { fetchClaudePickerCatalog = old })
+	for _, tc := range []struct {
+		name, body       string
+		offline, blocked bool
+	}{
+		{name: "legacy", body: `{"state":"ready","models":[{"slug":"example/new"}]}`},
+		{name: "partial negative", body: `{"state":"partial","context_limits":[{"slug":"example/new","coding_incompatible":true}]}`, blocked: true},
+		{name: "exact slug", body: `{"state":"ready","context_limits":[{"slug":"example/New","coding_incompatible":true}]}`},
+		{name: "offline", offline: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fetchClaudePickerCatalog = func(string) (claudePickerCatalogResponse, error) {
+				if tc.offline {
+					return claudePickerCatalogResponse{}, errors.New("offline")
+				}
+				var response claudePickerCatalogResponse
+				err := json.Unmarshal([]byte(tc.body), &response)
+				return response, err
+			}
+			err := preflightClaudePickerAddition("example/new")
+			if (err != nil) != tc.blocked {
+				t.Fatalf("err=%v blocked=%t", err, tc.blocked)
+			}
+		})
+	}
+}
+
+func TestPickerAddPreservesInstalledRowAfterContextLimitDrops(t *testing.T) {
+	stubSupportedClaudePickerVersion(t)
+	env, a := prepareManagedPicker(t, false)
+	const saved = "claude-baseten-glm-5-2"
+	stubPickerCatalog(t,
+		claudePickerCatalogModel{Slug: "zai-org/GLM-5.2", ContextTokens: 128_000},
+		claudePickerCatalogModel{Slug: "example/new", ContextTokens: 200_000},
+	)
+	fetch := fetchRoutingAdminStatus
+	t.Cleanup(func() { fetchRoutingAdminStatus = fetch })
+	fetchRoutingAdminStatus = func(addr string) (routingAdminStatus, error) {
+		status, err := fetch(addr)
+		if err == nil {
+			status.Clients[0].ModelPicker = &modelPickerAdminStatus{
+				Enabled: true,
+				Models: []modelPickerAdminStatusModel{
+					{Alias: saved, Slug: "zai-org/GLM-5.2", ContextTokens: 128_000},
+					{Alias: "claude-baseten-new", Slug: "example/new", ContextTokens: 200_000},
+				},
+			}
+		}
+		return status, err
+	}
+	for _, dryRun := range []bool{true, false} {
+		var out bytes.Buffer
+		rc := a.mutatePickerConfig([]string{"add", "example/new"}, mutationOptions{JSON: true, DryRun: dryRun, OperationID: "add-new"}, &out)
+		if rc != 0 {
+			t.Fatalf("add dryRun=%t rc=%d: %s", dryRun, rc, out.String())
+		}
+	}
+	rows := readTree(t, env.settings)["modelPicker"].(map[string]any)["options"].([]any)
+	if len(rows) != 2 || rowModel(rows[0]) != saved || rowModel(rows[1]) != "claude-baseten-new" {
+		t.Fatalf("unexpected picker rows: %#v", rows)
+	}
+	status, err := a.currentPickerStatus()
+	if err != nil || !status.CanPreserveRows || status.UserFileSync != "blocked" {
+		t.Fatalf("picker status: %+v, err=%v", status, err)
+	}
+	var out bytes.Buffer
+	if rc := a.mutatePickerConfig([]string{"remove", saved}, mutationOptions{JSON: true, OperationID: "remove-saved"}, &out); rc != 0 {
+		t.Fatalf("remove saved: %s", out.String())
+	}
+	rows = readTree(t, env.settings)["modelPicker"].(map[string]any)["options"].([]any)
+	if len(rows) != 1 || rowModel(rows[0]) != "claude-baseten-new" {
+		t.Fatalf("unexpected rows after removal: %#v", rows)
+	}
+}
+
+func TestPickerCannotPreserveExternallyEditedShortRow(t *testing.T) {
+	env, a, setProjection := prepareMillionContextPicker(t)
+	setProjection(true, 128_000)
+	status, err := a.currentPickerStatus()
+	if err != nil || !status.CanPreserveRows {
+		t.Fatalf("expected managed row to remain editable: %+v %v", status, err)
+	}
+	root := readTree(t, env.settings)
+	rows := root["modelPicker"].(map[string]any)["options"].([]any)
+	rows[0].(map[string]any)["label"] = "External edit"
+	edited, err := json.Marshal(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(env.settings, edited, 0600); err != nil {
+		t.Fatal(err)
+	}
+	status, err = a.currentPickerStatus()
+	if err != nil || status.CanPreserveRows || status.UserFileSync != "blocked" {
+		t.Fatalf("unexpected status after external edit: %+v %v", status, err)
 	}
 }

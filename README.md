@@ -69,6 +69,12 @@ the app from the current Homebrew package.
 The app and CLI update the same configuration. You can use either interface
 without maintaining separate state.
 
+Switch uses the [Baseten model catalog](https://docs.baseten.co/inference/model-apis/overview)
+to check for text input, text output, and tool calling. The pickers hide new
+choices that explicitly lack one of these capabilities. Models that also
+accept screenshots remain eligible. Missing capability information leaves
+a model visible. Refreshing the catalog keeps your existing selections.
+
 ## Pi
 
 Install the direct Baseten provider for
@@ -82,7 +88,10 @@ pi --provider baseten --model <model-slug>
 ```
 
 `pi install` reads the visible model catalog through the Baseten CLI and adds
-only the direct `baseten` provider to Pi. It joins exact model IDs with the
+only the direct `baseten` provider to Pi. It uses the environment API key to
+check capabilities with Baseten, preserving Pi's saved default and explicitly
+selected cycling models. If that lookup fails, the installer keeps the full
+visible list. It also joins exact model IDs with the
 public [models.dev](https://models.dev/) catalog for reasoning and text/image
 input capabilities. Models without an exact capability match use conservative
 defaults and are reported during installation. The API key remains in the

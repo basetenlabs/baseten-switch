@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -111,7 +112,7 @@ func (unavailablePiConfigStore) Uninstall(context.Context, string) (piUninstallR
 }
 
 type piCatalogSource interface {
-	Models(context.Context) ([]piProviderModel, error)
+	Models(context.Context, map[string]bool) ([]piProviderModel, error)
 }
 
 type piCapabilityEnrichment struct {
@@ -130,7 +131,7 @@ type basetenCLICatalogSource struct {
 	timeout time.Duration
 }
 
-func (s basetenCLICatalogSource) Models(ctx context.Context) ([]piProviderModel, error) {
+func (s basetenCLICatalogSource) Models(ctx context.Context, excluded map[string]bool) ([]piProviderModel, error) {
 	bin, err := s.find()
 	if err != nil {
 		return nil, fmt.Errorf("find Baseten CLI: %w", err)
@@ -160,7 +161,7 @@ func (s basetenCLICatalogSource) Models(ctx context.Context) ([]piProviderModel,
 	if err != nil {
 		return nil, fmt.Errorf("run 'baseten model-api list --output json': %w", err)
 	}
-	return parsePiModelCatalog(raw)
+	return parsePiModelCatalog(raw, excluded)
 }
 
 func runPiCatalogCommand(ctx context.Context, name string, args ...string) ([]byte, error) {
@@ -175,11 +176,12 @@ func runPiCatalogCommand(ctx context.Context, name string, args ...string) ([]by
 }
 
 type piAdapterDependencies struct {
-	catalog      piCatalogSource
-	capabilities piCapabilitySource
-	store        piConfigStore
-	homeDir      func() (string, error)
-	getenv       func(string) string
+	catalog         piCatalogSource
+	codingTransport http.RoundTripper
+	capabilities    piCapabilitySource
+	store           piConfigStore
+	homeDir         func() (string, error)
+	getenv          func(string) string
 }
 
 var newPiConfigStore = func() piConfigStore {
@@ -194,10 +196,11 @@ var piDependencies = func() piAdapterDependencies {
 			run:     runPiCatalogCommand,
 			timeout: 30 * time.Second,
 		},
-		capabilities: newModelsDevPiCapabilitySource(),
-		store:        newPiConfigStore(),
-		homeDir:      os.UserHomeDir,
-		getenv:       os.Getenv,
+		codingTransport: http.DefaultTransport,
+		capabilities:    newModelsDevPiCapabilitySource(),
+		store:           newPiConfigStore(),
+		homeDir:         os.UserHomeDir,
+		getenv:          os.Getenv,
 	}
 }
 
@@ -234,13 +237,25 @@ func runPi(
 
 	switch args[0] {
 	case "install":
-		if strings.TrimSpace(deps.getenv("BASETEN_API_KEY")) == "" {
+		apiKey := strings.TrimSpace(deps.getenv("BASETEN_API_KEY"))
+		if apiKey == "" {
 			fmt.Fprintln(errOut, "pi install: BASETEN_API_KEY must be set in the environment")
 			return 1
 		}
-		models, err := deps.catalog.Models(ctx)
+		var excluded map[string]bool
+		if deps.codingTransport != nil {
+			excluded, err = piCodingExclusions(ctx, deps.codingTransport, apiKey, agentDir)
+			if err != nil {
+				fmt.Fprintln(errOut, "pi install: warning: could not verify model compatibility. Keeping all visible models.")
+			}
+		}
+		models, err := deps.catalog.Models(ctx, excluded)
 		if err != nil {
 			fmt.Fprintf(errOut, "pi install: load Baseten model catalog: %v\n", err)
+			return 1
+		}
+		if len(models) == 0 {
+			fmt.Fprintln(errOut, "pi install: no compatible coding models are available. Existing configuration was left unchanged.")
 			return 1
 		}
 		enrichment, err := deps.capabilities.Enrich(ctx, models)
@@ -355,7 +370,7 @@ func resolvePiAgentDir(configured string, homeDir func() (string, error)) (strin
 	}
 }
 
-func parsePiModelCatalog(raw []byte) ([]piProviderModel, error) {
+func parsePiModelCatalog(raw []byte, excluded map[string]bool) ([]piProviderModel, error) {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
 	var response struct {
@@ -385,6 +400,10 @@ func parsePiModelCatalog(raw []byte) ([]piProviderModel, error) {
 		id := strings.TrimSpace(item.Name)
 		if id == "" {
 			return nil, errors.New("Baseten model catalog contains an empty model name")
+		}
+		// Media-only rows may have neither a token limit nor per-token costs.
+		if excluded[id] {
+			continue
 		}
 		if item.ContextLength <= 0 {
 			return nil, fmt.Errorf("Baseten model %q has invalid context length %d", id, item.ContextLength)

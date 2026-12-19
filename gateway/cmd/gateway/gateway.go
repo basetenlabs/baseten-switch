@@ -1668,6 +1668,46 @@ func (g *Gateway) upstreamModelFor(rc resolvedClientConfig) string {
 	return rc.DefaultModel
 }
 
+// Baseten discovery can supply a client's own picker directly. Only filter
+// new choices in a complete list. Saved routes, aliases and opaque responses
+// remain usable, and native provider catalogs never take this path.
+func filterBasetenDiscovery(body []byte, rc resolvedClientConfig) ([]byte, bool) {
+	var page map[string]json.RawMessage
+	var rows []json.RawMessage
+	if json.Unmarshal(body, &page) != nil || json.Unmarshal(page["data"], &rows) != nil {
+		return body, false
+	}
+	var more bool
+	if raw, ok := page["has_more"]; ok && (json.Unmarshal(raw, &more) != nil || more) {
+		return body, false
+	}
+	saved := make(map[string]bool)
+	for _, entry := range computeModelCatalog(rc) {
+		saved[entry.Slug] = true
+	}
+	keep := rows[:0]
+	for _, raw := range rows {
+		var model struct {
+			ID string `json:"id"`
+			pricing.CodingCapabilities
+		}
+		if json.Unmarshal(raw, &model) == nil && model.ID != "" &&
+			!saved[model.ID] && model.Incompatible() {
+			continue
+		}
+		keep = append(keep, raw)
+	}
+	if len(keep) == len(rows) {
+		return body, false
+	}
+	page["data"], _ = json.Marshal(keep)
+	filtered, err := json.Marshal(page)
+	if err != nil {
+		return body, false
+	}
+	return filtered, true
+}
+
 func (g *Gateway) forwardModelsGet(cl *clientListener, w http.ResponseWriter, r *http.Request) {
 	if cl.cfg.NativeDisabled {
 		g.aliasModelsGet(cl, w, r)
@@ -1731,6 +1771,14 @@ func (g *Gateway) forwardModelsGet(cl *clientListener, w http.ResponseWriter, r 
 	body, _ := io.ReadAll(resp.Body)
 	h := w.Header()
 	proxy.CopyHeader(h, resp.Header)
+	if rt == "baseten" && resp.StatusCode == http.StatusOK && h.Get("Content-Encoding") == "" {
+		if filtered, changed := filterBasetenDiscovery(body, cl.cfg); changed {
+			body = filtered
+			h.Del("ETag")
+			h.Del("Content-MD5")
+			h.Del("Digest")
+		}
+	}
 	if h.Get("Content-Type") == "" {
 		h.Set("Content-Type", "application/json")
 	}

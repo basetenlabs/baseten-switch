@@ -368,7 +368,7 @@ func (p *Pricing) HydrateFromBaseten(baseURL, apiKey, expectedModel string) erro
 	req.Header.Set("authorization", "Bearer "+apiKey)
 	req.Header.Set("accept", "application/json")
 	client := &http.Client{Timeout: 20 * time.Second}
-	return p.hydrateFromRequest(client, req, expectedModel)
+	return p.HydrateFromRequest(client, req, expectedModel)
 }
 
 func (p *Pricing) HydrateFromBasetenClient(client *http.Client, baseURL, expectedModel string) error {
@@ -378,10 +378,11 @@ func (p *Pricing) HydrateFromBasetenClient(client *http.Client, baseURL, expecte
 		return err
 	}
 	req.Header.Set("accept", "application/json")
-	return p.hydrateFromRequest(client, req, expectedModel)
+	return p.HydrateFromRequest(client, req, expectedModel)
 }
 
-func (p *Pricing) hydrateFromRequest(client *http.Client, req *http.Request, expectedModel string) error {
+// HydrateFromRequest loads the Baseten catalog using a caller-authenticated request.
+func (p *Pricing) HydrateFromRequest(client *http.Client, req *http.Request, expectedModel string) error {
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
@@ -444,12 +445,13 @@ func (p *Pricing) publishLocked(snapshot *Snapshot) {
 }
 
 type basetenCandidate struct {
-	prices       map[string]Price
-	ratePresence map[string]RatePresence
-	models       []string
-	source       string
-	revision     string
-	fetchedAt    time.Time
+	codingIncompatible map[string]bool
+	prices             map[string]Price
+	ratePresence       map[string]RatePresence
+	models             []string
+	source             string
+	revision           string
+	fetchedAt          time.Time
 }
 
 func basetenProviderCatalog(
@@ -473,7 +475,8 @@ func basetenProviderCatalog(
 		}
 		record := ModelRecord{
 			Provider: ProviderBaseten, CanonicalModelID: id,
-			Availability: availability,
+			Availability:       availability,
+			CodingIncompatible: candidate.codingIncompatible[id],
 			Profiles: map[ExecutionProfile]ProfileDefinition{
 				ProfileStandard: {
 					Profile: ProfileStandard, Supported: true, Provenance: provenance,
@@ -584,6 +587,7 @@ func staticBasetenProviderCatalog(
 func parseBasetenCatalog(body []byte, source string, fetchedAt time.Time) (basetenCandidate, error) {
 	var data struct {
 		Data []struct {
+			CodingCapabilities
 			ID      string          `json:"id"`
 			Pricing json.RawMessage `json:"pricing"`
 		} `json:"data"`
@@ -595,6 +599,7 @@ func parseBasetenCatalog(body []byte, source string, fetchedAt time.Time) (baset
 		return basetenCandidate{}, fmt.Errorf("Baseten catalog contains no models")
 	}
 
+	codingIncompatible := make(map[string]bool, len(data.Data))
 	prices := make(map[string]Price, len(data.Data))
 	ratePresence := make(map[string]RatePresence, len(data.Data))
 	models := make([]string, 0, len(data.Data))
@@ -609,6 +614,7 @@ func parseBasetenCatalog(body []byte, source string, fetchedAt time.Time) (baset
 		}
 		seen[id] = true
 		models = append(models, id)
+		codingIncompatible[id] = model.Incompatible()
 
 		price, presence, priced, err := parseBasetenPrice(model.Pricing)
 		if err != nil {
@@ -624,12 +630,13 @@ func parseBasetenCatalog(body []byte, source string, fetchedAt time.Time) (baset
 		source = "baseten-v1-models"
 	}
 	return basetenCandidate{
-		prices:       prices,
-		ratePresence: ratePresence,
-		models:       models,
-		source:       source,
-		revision:     catalogRevisionWithRatePresence(models, prices, ratePresence),
-		fetchedAt:    fetchedAt,
+		codingIncompatible: codingIncompatible,
+		prices:             prices,
+		ratePresence:       ratePresence,
+		models:             models,
+		source:             source,
+		revision:           basetenCatalogRevision(models, prices, ratePresence, codingIncompatible),
+		fetchedAt:          fetchedAt,
 	}, nil
 }
 
@@ -791,10 +798,11 @@ func catalogRevision(models []string, prices map[string]Price) string {
 	return "sha256:" + hex.EncodeToString(hash.Sum(nil))
 }
 
-func catalogRevisionWithRatePresence(
+func basetenCatalogRevision(
 	models []string,
 	prices map[string]Price,
 	presence map[string]RatePresence,
+	codingIncompatible map[string]bool,
 ) string {
 	hash := sha256.New()
 	_, _ = io.WriteString(hash, catalogRevision(models, prices))
@@ -806,6 +814,7 @@ func catalogRevisionWithRatePresence(
 			value.CacheRead,
 			value.CacheWrite5m,
 			value.CacheWrite1h,
+			codingIncompatible[model],
 		} {
 			if present {
 				_, _ = hash.Write([]byte{1})
