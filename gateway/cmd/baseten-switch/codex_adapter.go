@@ -63,6 +63,7 @@ import (
 
 	"github.com/basetenlabs/baseten-switch/gateway/cmd/gateway"
 	"github.com/basetenlabs/baseten-switch/gateway/internal/config"
+	"github.com/basetenlabs/baseten-switch/gateway/internal/safefile"
 )
 
 const (
@@ -77,6 +78,9 @@ func cmdCodex(args []string) int {
 	if len(args) == 0 {
 		fmt.Fprintln(os.Stderr, "usage: baseten-switch codex on|off|status|route <baseten-slug>|reasoning baseten <model> on|off|follow-harness|effort <value>|default  (start/stop are aliases for on/off)")
 		return 2
+	}
+	if args[0] == "connection" {
+		return cmdClientConnection(codexHarnessName, args[1:], os.Stdout)
 	}
 	if replayed, rc := preflightCodexTerminalReplay(args); replayed {
 		return rc
@@ -185,6 +189,8 @@ type codexAdapter struct {
 	gatewayPorts  map[string]bool // every local port we consider "ours" (door binds + router listeners)
 	out           io.Writer       // human-readable action/warning output
 	in            io.Reader       // consent answers (os.Stdin; tests substitute)
+
+	confirmedOverlay *safefile.Snapshot
 }
 
 func newCodexAdapterFromEnv() (*codexAdapter, error) {
@@ -192,6 +198,10 @@ func newCodexAdapterFromEnv() (*codexAdapter, error) {
 	if err != nil {
 		return nil, err
 	}
+	return codexAdapterFromConfig(f, cfgPath)
+}
+
+func codexAdapterFromConfig(f *config.File, cfgPath string) (*codexAdapter, error) {
 	client, port, ports, err := codexDoorPort(f)
 	if err != nil {
 		return nil, fmt.Errorf("%v (config: %s)", err, cfgPath)
@@ -479,6 +489,22 @@ func writeCodexOverlay(path string, b []byte) error {
 	return nil
 }
 
+// A GUI confirmation applies only to the exact profile shown for review.
+func (a *codexAdapter) replaceOverlay(raw []byte) error {
+	if a.confirmedOverlay == nil {
+		return writeCodexOverlay(a.overlayPath, raw)
+	}
+	_, err := a.confirmedOverlay.Replace(raw, 0o600)
+	return err
+}
+
+func (a *codexAdapter) removeOverlay() error {
+	if a.confirmedOverlay != nil {
+		return a.confirmedOverlay.Remove()
+	}
+	return os.Remove(a.overlayPath)
+}
+
 // --- backup ------------------------------------------------------------------
 
 // codexBackup is the whole-file snapshot taken on the first `on`.
@@ -539,6 +565,10 @@ func (a *codexAdapter) poisonedBackup(bak *codexBackup) bool {
 // --- on ----------------------------------------------------------------------
 
 func (a *codexAdapter) on() int {
+	return a.installProfile(nil)
+}
+
+func (a *codexAdapter) installProfile(confirmedConfig *safefile.Snapshot) int {
 	if a.slugErr != nil {
 		fmt.Fprintf(a.out, "codex on: %v\n", a.slugErr)
 		return 1
@@ -598,7 +628,7 @@ func (a *codexAdapter) on() int {
 	}
 
 	if changed {
-		if err := writeCodexOverlay(a.overlayPath, desired); err != nil {
+		if err := a.replaceOverlay(desired); err != nil {
 			if nb != nil {
 				// Nothing was modified; drop the staged backup.
 				os.Remove(a.backupPath)
@@ -622,8 +652,8 @@ func (a *codexAdapter) on() int {
 		}
 	}
 
-	if !a.clientEnabled {
-		if rc := a.unpark(); rc != 0 {
+	if !a.clientEnabled && (confirmedConfig != nil || a.confirmEnable()) {
+		if rc := a.enableClient(confirmedConfig); rc != 0 {
 			return rc
 		}
 	}
@@ -705,7 +735,7 @@ func appendEnvLine(path, key, value string) error {
 	return os.Rename(tmp.Name(), path)
 }
 
-// unpark offers to flip the parked gateway client's enabled: false to
+// confirmEnable offers to flip the parked gateway client's enabled: false to
 // true (plan item 2.2): explicit consent, then the comment-preserving
 // scalar edit, then SIGHUP-and-verify. Declining is not an error; the
 // overlay is additive and already installed, it just has no live route
@@ -713,7 +743,7 @@ func appendEnvLine(path, key, value string) error {
 // enabling the client changes the shared door port spec, and the
 // door's SIGHUP diff rebinds the door port, briefly resetting live
 // Claude Code connections (the Codex integration contract risk 3).
-func (a *codexAdapter) unpark() int {
+func (a *codexAdapter) confirmEnable() bool {
 	fmt.Fprintf(a.out, "the gateway %s client is parked (enabled: false in %s); 'codex --profile baseten' has no live route until it is enabled.\n", a.clientName, a.configPath)
 	fmt.Fprintf(a.out, "Enabling it changes the shared door port spec: the door's SIGHUP rebinds port %s, briefly resetting live Claude Code connections.\n", a.desiredPort)
 	fmt.Fprintf(a.out, "Enable the %s client now? [y/N] ", a.clientName)
@@ -721,9 +751,26 @@ func (a *codexAdapter) unpark() int {
 	fmt.Fscanln(a.in, &resp)
 	if !strings.EqualFold(strings.TrimSpace(resp), "y") {
 		fmt.Fprintf(a.out, "left parked; re-run 'baseten-switch codex on' to enable it later, or set enabled: true on the %s client in %s and SIGHUP the router\n", a.clientName, a.configPath)
-		return 0
+		return false
 	}
-	if err := config.SetClientScalars(a.configPath, a.clientName, map[string]string{"enabled": "true"}); err != nil {
+	return true
+}
+
+func (a *codexAdapter) enableClient(confirmed *safefile.Snapshot) int {
+	enable := func(path string) error {
+		return config.SetClientScalars(path, a.clientName, map[string]string{"enabled": "true"})
+	}
+	var err error
+	if confirmed == nil {
+		err = enable(a.configPath)
+	} else {
+		var desired []byte
+		desired, err = previewExactConfigEdit(a.configPath, confirmed.Data, confirmed.Mode, enable)
+		if err == nil {
+			err = compareAndSwapExactConfig(a.configPath, exactConfigHash(confirmed.Data), desired, confirmed.Mode)
+		}
+	}
+	if err != nil {
 		fmt.Fprintf(a.out, "codex on: enable the %s client: %v\n", a.clientName, err)
 		return 1
 	}
@@ -854,7 +901,7 @@ func (a *codexAdapter) off() int {
 		// the claude settings.json drift, hence the warning prefix.
 		if a.overlayManaged(raw) {
 			fmt.Fprintf(a.out, "warning: %s changed since 'on' (codex never rewrites the overlay, so the edits are user-made) but still points at the gateway; removing the gateway-owned overlay\n", a.overlayPath)
-			if err := os.Remove(a.overlayPath); err != nil {
+			if err := a.removeOverlay(); err != nil {
 				fmt.Fprintf(a.out, "codex off: remove %s: %v\n", a.overlayPath, err)
 				return 1
 			}
@@ -878,13 +925,13 @@ func (a *codexAdapter) off() int {
 
 	// Clean restore: hash matches the file exactly as written at on.
 	if !bak.Existed {
-		if err := os.Remove(a.overlayPath); err != nil && !os.IsNotExist(err) {
+		if err := a.removeOverlay(); err != nil && !os.IsNotExist(err) {
 			fmt.Fprintf(a.out, "codex off: remove %s: %v\n", a.overlayPath, err)
 			return 1
 		}
 		fmt.Fprintf(a.out, "codex: off (%s did not exist before 'on'; removed)\n", a.overlayPath)
 	} else {
-		if err := writeCodexOverlay(a.overlayPath, bak.Content); err != nil {
+		if err := a.replaceOverlay(bak.Content); err != nil {
 			fmt.Fprintf(a.out, "codex off: %v\n", err)
 			return 1
 		}
@@ -906,7 +953,7 @@ func (a *codexAdapter) offStripOnly(raw []byte, existed bool) int {
 		return 0
 	}
 	if a.overlayManaged(raw) {
-		if err := os.Remove(a.overlayPath); err != nil {
+		if err := a.removeOverlay(); err != nil {
 			fmt.Fprintf(a.out, "codex off: remove %s: %v\n", a.overlayPath, err)
 			return 1
 		}

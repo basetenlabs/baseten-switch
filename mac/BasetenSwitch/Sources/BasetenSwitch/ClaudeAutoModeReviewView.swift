@@ -6,17 +6,41 @@ struct ClaudeCodeReviewerStatus: Decodable {
     let connected: Bool
     let routingEnabled: Bool
     let settingsPending: Bool
+    let serverReview: Bool?
+
+    var canUpgradeReview: Bool {
+        model == claudeReviewerPreset && serverReview == false && connected && routingEnabled
+    }
+}
+
+enum ClaudeReviewOutcome {
+    case reviewed, failed
+}
+
+extension RequestItem {
+    var claudeReviewOutcome: ClaudeReviewOutcome? {
+        // A failed review can arrive with a successful model response.
+        if let review = autoModeReview {
+            let failed = review.decisions.contains {
+                $0.reason == .reviewerUnavailable || $0.reason == .invalidReview
+            }
+            return failed ? .failed : .reviewed
+        }
+        guard requestClassification?.isClaudeAutoPermissionCheck == true,
+              requestClassification?.routingAction == "baseten",
+              servedModel == claudeReviewerPreset else { return nil }
+        return isError ? .failed : .reviewed
+    }
 }
 
 struct ClaudeSettingsView: View {
     @ObservedObject var state: BasetenSwitchState
     @ObservedObject var requests: RequestsStore
     let isPreview: Bool
-    let openDesktopSetup: () -> Void
+    let navigation: RouterWindowNavigation
     let viewRequests: () -> Void
     let takeReviewerEntry: () -> String?
 
-    @State private var showsRestartHelp = false
     @State private var reviewerConfirmation: RoutingToken?
 
     private var code: ClaudeCodeReviewerStatus? { state.claudeCodeReviewerStatus }
@@ -24,16 +48,22 @@ struct ClaudeSettingsView: View {
     private var canChange: Bool { !isPreview && state.canMutateClaudeDesktop }
     private var codeEnabled: Bool { code?.model == claudeReviewerPreset }
     private var desktopEnabled: Bool { desktop?.autoModeReviewer?.model == claudeReviewerPreset }
+    private let separateReviewDetail = "Claude receives proposed actions first, then asks Flash to check them."
+    private let failedReviewDetail = "The last review failed. Check the tool result in Claude."
 
     var body: some View {
         ScrollViewReader { scroll in
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     Text("Claude").font(.title2.weight(.semibold))
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Connections").font(.headline)
+                        ClientConnections(state: state, page: .claude, isPreview: isPreview, navigation: navigation)
+                    }
                     VStack(alignment: .leading, spacing: 6) {
                         Label("Auto mode review", systemImage: "checkmark.shield")
                             .font(.headline)
-                        Text("Claude decides which actions to send for review. Some actions can run without a review.")
+                        Text("With server review, Switch checks tool actions before they reach Claude. Some actions can run without a check.")
                             .font(.callout).foregroundStyle(.secondary)
                         HStack(alignment: .firstTextBaseline, spacing: 6) {
                             Text("Reviewer").foregroundStyle(.secondary)
@@ -83,35 +113,27 @@ struct ClaudeSettingsView: View {
 
     private var codeRow: some View {
         let custom = code.map { !$0.model.isEmpty && $0.model != claudeReviewerPreset } == true
-        let review = latestReview(client: "claude-code")
+        let failed = lastReviewFailed(client: "claude-code")
         let disabledReason = codeToggleDisabledReason(custom: custom)
         return reviewerRow(
             clientName: "claude-code",
             title: "Claude Code",
-            detail: disabledReason ?? codeDetail(review: review),
-            attention: code?.settingsPending == true || codeEnabled && review?.isError == true,
+            detail: disabledReason ?? codeDetail(failed: failed),
+            attention: code?.settingsPending == true || codeEnabled && failed,
             enabled: codeEnabled,
             canToggle: disabledReason == nil,
+            offerServerReview: code?.canUpgradeReview == true,
             identifier: "claude-code-reviewer-opt-in",
             set: state.requestClaudeCodeReviewer
         ) {
             if state.savingClaudeCodeReviewer {
                 ProgressView().controlSize(.small)
-            } else if code?.settingsPending == true {
+            } else if code?.settingsPending == true && code?.canUpgradeReview != true {
                 Button("Retry") { state.requestClaudeCodeReviewer(codeEnabled) }
-                    .disabled(!canChange || codeEnabled
+                    .disabled(disabledReason != nil || codeEnabled
                         && (code?.connected != true || code?.routingEnabled != true))
-            } else if codeEnabled && code?.routingEnabled == true {
-                if review?.isError == true {
-                    Button("View requests", action: viewRequests)
-                } else if review == nil {
-                    Button("How to restart") { showsRestartHelp = true }
-                        .popover(isPresented: $showsRestartHelp) {
-                            Text("Exit the current Claude Code session and open a new one to load the saved reviewer.")
-                                .frame(width: 245, alignment: .leading)
-                                .padding(16)
-                        }
-                }
+            } else if codeEnabled && code?.routingEnabled == true && failed {
+                Button("View requests", action: viewRequests)
             }
         }
     }
@@ -122,8 +144,8 @@ struct ClaudeSettingsView: View {
         guard let code else { return "Waiting for Claude Code settings from Switch." }
         if custom { return "A custom reviewer is configured in the gateway." }
         if !codeEnabled {
-            if !code.connected { return "Claude Code is disconnected. Run baseten-switch claude on in Terminal." }
-            if !code.routingEnabled { return "Routing Overrides are off. Turn them on in the Switch menu to enable review." }
+            if !code.connected { return "Connect Claude Code above to enable review." }
+            if !code.routingEnabled { return "Turn on Routing Overrides in Overview to enable review." }
         }
         if state.hasAnyConfigMutation { return "Switch is applying another settings change." }
         if !canChange {
@@ -132,30 +154,43 @@ struct ClaudeSettingsView: View {
         return nil
     }
 
-    private func codeDetail(review: RequestItem?) -> String {
+    private func codeDetail(failed: Bool) -> String {
         guard let code else { return "Waiting for Claude Code settings from Switch." }
         if !code.connected { return "Reconnect Claude Code to use the saved reviewer." }
         if !code.routingEnabled { return "Turn on Routing Overrides to use the saved reviewer." }
-        if code.settingsPending { return "Claude Code settings need to be synchronized." }
-        if !codeEnabled { return "Uses Claude Code’s configured review settings." }
-        return reviewDetail(review) ?? "Restart the Claude Code session to apply."
+        if code.settingsPending {
+            return code.canUpgradeReview
+                ? "Settings are out of sync. Use server review to update them."
+                : "Claude Code settings are out of sync."
+        }
+        if !codeEnabled { return "Turn on the Baseten reviewer for new sessions." }
+        if failed { return failedReviewDetail }
+        if code.canUpgradeReview { return separateReviewDetail }
+        if code.serverReview == true {
+            return "New sessions use server review when supported. Restart only the open sessions you want to update."
+        }
+        return "New sessions use Flash. Restart only the open sessions you want to update."
     }
 
-    private var desktopConnectionMatches: Bool {
-        guard let desktop, desktop.gatewayReady else { return false }
+    private var desktopProfile: (matches: Bool, serverReview: Bool?) {
+        guard let desktop, desktop.gatewayReady else { return (false, nil) }
         let store = ClaudeDesktopConfigurationStore(
             configurationName: state.variant.channel == .stable ? "Baseten Switch" : "Baseten Switch Preview")
-        return store.isConfigured(connection: desktop.connectionSettings)
+        let connection = desktop.connectionSettings
+        let version = connection.serverReviewEligible ? SystemClaudeDesktopApplication().installation()?.version : nil
+        return (store.isConfigured(connection: connection, appVersion: version),
+                connection.serverReviewPreference(appVersion: version))
     }
 
     private var desktopRow: some View {
         let custom = desktop?.autoModeReviewer != nil && !desktopEnabled
         let needsModel = desktop?.enableReviewer == .addModelAndEnableReviewer && !custom
         let configured = desktop?.configured == true
-        let review = latestReview(client: "claude-desktop")
+        let failed = lastReviewFailed(client: "claude-desktop")
         let pending = state.pendingClaudeDesktop?.kind.isReviewerChange == true
         let ready = desktop?.gatewayReady == true && state.claudeDesktopStatusError == nil
-        let applyNeeded = ready && !desktopConnectionMatches
+        let profile = desktopProfile
+        let applyNeeded = ready && !profile.matches
         let canEdit = canChange && !custom && ready
         let detail: String
         if pending { detail = "Saving the Claude Desktop reviewer…" }
@@ -168,20 +203,30 @@ struct ClaudeSettingsView: View {
             detail = state.claudeModelPickerMutationDisabledReason ?? "Switch is waiting for the local gateway."
         }
         else if applyNeeded && needsModel {
-            detail = "Desktop has pending changes. You can turn on review before applying them."
+            detail = "You can turn on review before applying your Desktop changes."
         }
-        else if applyNeeded { detail = "Saved in Switch. Apply the setting and restart Claude Desktop to use it." }
+        else if applyNeeded && profile.serverReview == false {
+            detail = "You can switch to server review before applying your Desktop changes."
+        }
+        else if applyNeeded && profile.serverReview == true {
+            detail = "Saved in Switch. Restart Claude Desktop to use server review."
+        }
+        else if applyNeeded { detail = "Apply your changes and restart Claude Desktop." }
         else if needsModel { detail = "Switch will ask before adding GLM-5.3-Flash to your Desktop models." }
-        else if !desktopEnabled { detail = "Uses the generated profile’s default review settings." }
-        else { detail = reviewDetail(review) ?? "Reviewer configured in the applied profile." }
+        else if !desktopEnabled { detail = "Flash review is off for the Code tab." }
+        else if failed { detail = failedReviewDetail }
+        else if profile.serverReview == false { detail = separateReviewDetail }
+        else if profile.serverReview == true { detail = "Server review is enabled in the Desktop profile." }
+        else { detail = "Claude Desktop requests reviews separately." }
 
         return reviewerRow(
             clientName: "claude-desktop",
             title: "Claude Desktop · Code tab",
             detail: detail,
-            attention: applyNeeded || desktopEnabled && review?.isError == true,
+            attention: applyNeeded || desktopEnabled && failed,
             enabled: desktopEnabled,
             canToggle: canEdit,
+            offerServerReview: profile.serverReview == false,
             identifier: "claude-desktop-reviewer-opt-in",
             set: { enabled in
                 if enabled && needsModel {
@@ -193,15 +238,8 @@ struct ClaudeSettingsView: View {
         ) {
             if pending {
                 ProgressView().controlSize(.small)
-            } else if !custom {
-                if !configured {
-                    Button("Set up…") { openDesktopSetup() }
-                        .disabled(isPreview || desktop == nil)
-                } else if applyNeeded {
-                    Button("Apply and restart…") { openDesktopSetup() }.disabled(isPreview || state.hasAnyConfigMutation)
-                } else if desktopEnabled && review?.isError == true {
-                    Button("View requests", action: viewRequests)
-                }
+            } else if !custom && desktopEnabled && failed && !applyNeeded {
+                Button("View requests", action: viewRequests)
             }
         }
         .sheet(isPresented: Binding(
@@ -214,25 +252,18 @@ struct ClaudeSettingsView: View {
         }
     }
 
-    private func latestReview(client: String) -> RequestItem? {
-        guard !requests.isStale, requests.filter == .all else { return nil }
-        return requests.snapshot?.items.first {
-            $0.client == client && $0.requestClassification?.routingAction == "baseten"
-                && $0.servedModel == claudeReviewerPreset
-                && $0.completedAt >= (state.claudeReviewerChangeStartedAt[client] ?? .distantPast)
+    private func lastReviewFailed(client: String) -> Bool {
+        guard !requests.isStale, requests.filter == .all else { return false }
+        let since = state.claudeReviewerChangeStartedAt[client] ?? .distantPast
+        for item in requests.snapshot?.items ?? [] where item.client == client && item.completedAt >= since {
+            if let outcome = item.claudeReviewOutcome { return outcome == .failed }
         }
-    }
-
-    private func reviewDetail(_ review: RequestItem?) -> String? {
-        guard let review else { return nil }
-        return review.isError
-            ? "Reviewer unavailable. Check the tool result in Claude."
-            : "Review response received."
+        return false
     }
 
     private func reviewerRow<Action: View>(
         clientName: String, title: String, detail: String, attention: Bool, enabled: Bool,
-        canToggle: Bool, identifier: String, set: @escaping (Bool) -> Void,
+        canToggle: Bool, offerServerReview: Bool, identifier: String, set: @escaping (Bool) -> Void,
         @ViewBuilder action: () -> Action
     ) -> some View {
         HStack(alignment: .center, spacing: 12) {
@@ -247,10 +278,17 @@ struct ClaudeSettingsView: View {
                         .font(.caption)
                         .foregroundStyle(attention ? Color.orange : Color.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                    if enabled && canToggle && offerServerReview {
+                        Button("Use server review") { set(true) }
+                            .buttonStyle(.link)
+                            .controlSize(.small)
+                            .accessibilityLabel("Use server review for \(title)")
+                            .accessibilityIdentifier("\(clientName)-use-server-review")
+                    }
+                    action().controlSize(.small)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            action().controlSize(.small)
             HStack(spacing: 6) {
                 Button(enabled ? "On" : "Off") { set(!enabled) }
                     .buttonStyle(.plain)

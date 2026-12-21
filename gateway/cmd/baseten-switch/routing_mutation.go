@@ -83,9 +83,10 @@ type mutationOptions struct {
 }
 
 type mutationError struct {
-	Code      string `json:"code"`
-	Message   string `json:"message"`
-	Retryable bool   `json:"retryable"`
+	Code        string `json:"code"`
+	Message     string `json:"message"`
+	Retryable   bool   `json:"retryable"`
+	PickerIssue string `json:"picker_issue,omitempty"`
 }
 
 type mutationWarning struct {

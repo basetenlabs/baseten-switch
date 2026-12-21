@@ -437,6 +437,8 @@ struct LiveModelCatalogEntry: Equatable, Sendable {
     let slug: String
     let displayName: String
     let reasoning: ReasoningCapability?
+    let codingEligible: Bool
+    let contextTokens: Int64
 
     init?(dict: [String: Any]) {
         guard let slug = dict["slug"] as? String,
@@ -446,6 +448,8 @@ struct LiveModelCatalogEntry: Equatable, Sendable {
         }
         self.slug = slug
         self.displayName = displayName
+        codingEligible = (dict["coding_incompatible"] as? Bool) != true
+        contextTokens = Int64(dict["context_tokens"] as? Int ?? 0)
         if let rawReasoning = dict["reasoning"] {
             guard let reasoningDict = rawReasoning as? [String: Any],
                   let reasoning = ReasoningCapability(

@@ -513,3 +513,55 @@ func mustAtoi(t *testing.T, value string) int {
 	}
 	return parsed
 }
+
+func TestAdminRequestsProjectsBundledReviewOnGeneration(t *testing.T) {
+	now := time.Date(2026, time.August, 26, 12, 0, 0, 0, time.UTC)
+	setAdminRequestsNow(t, now)
+	g, dir := newAdminRequestsGateway(t, analytics.IndexOptions{})
+	startedAt := now.Add(-2 * time.Second)
+	prices := telemetryVariantPricing(t, startedAt).Capture()
+	req, err := captureTelemetryRequestV1(prices, startedAt, "claude-desktop", "baseten", "anthropic", "claude-sonnet-5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.autoModeReview = &telemetry.AutoModeReviewV1{
+		Model: "zai-org/GLM-5.3-Flash",
+		Decisions: []telemetry.ReviewDecisionV1{
+			{Tool: "Read", Decision: "allow"},
+			{Tool: "Bash", Decision: "deny", Reason: "insufficient_context"},
+		},
+	}
+	attempt := captureTelemetryAttemptV1(prices, startedAt, "baseten", "zai-org/GLM-5.4")
+	status := http.StatusOK
+	completion := telemetryCompletionV1{completedAt: now.Add(-time.Second), status: &status, responseComplete: true, toolCalls: 2}
+	event, err := req.event(attempt, completion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.autoModeReview.Decisions[1].Reason = "untrusted"
+	dropped, err := req.event(attempt, completion)
+	if err != nil || dropped.AutoModeReview != nil || dropped.EventID != req.eventID {
+		t.Fatal("invalid review suppressed or contaminated generation")
+	}
+	row := projectAdminRequest(event)
+	if row.AutoModeReview == nil || row.AutoModeReview.Decisions[1].Reason != "insufficient_context" {
+		t.Fatal("review changed after capture")
+	}
+	row.AutoModeReview.Decisions[1].Reason = "untrusted"
+	writeAdminRequestEvents(t, dir, event)
+	rr, resp := requestAdminRequests(t, g, "/v1/admin/requests", http.MethodGet)
+	if rr.Code != http.StatusOK || len(resp.Items) != 1 {
+		t.Fatalf("expected one generation, got %d rows and HTTP %d", len(resp.Items), rr.Code)
+	}
+	got := resp.Items[0]
+	if got.EventID != req.eventID || got.ServedModel != "zai-org/GLM-5.4" || got.RequestClassification != nil || got.AutoModeReview == nil {
+		t.Fatal("review changed primary model, row identity, or standalone classification")
+	}
+	const want = `"auto_mode_review":{"model":"zai-org/GLM-5.3-Flash","decisions":[{"tool":"Read","decision":"allow"},{"tool":"Bash","decision":"deny","reason":"insufficient_context"}]}`
+	if !strings.Contains(rr.Body.String(), want) {
+		t.Fatal("admin response omitted or changed the ordered review")
+	}
+	if adminRequestMatchesFilter(event, "errors") {
+		t.Fatal("denial changed the transport status of a successful generation")
+	}
+}

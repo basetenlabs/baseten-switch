@@ -130,7 +130,8 @@ func projectModelCatalog(
     var seenSlugs = Set<String>()
     var selectable: [ModelCatalogEntry] = []
     for liveModel in live {
-        guard seenSlugs.insert(liveModel.slug).inserted else {
+        guard liveModel.codingEligible,
+              seenSlugs.insert(liveModel.slug).inserted else {
             continue
         }
         guard let projected = ModelCatalogEntry(dict: [

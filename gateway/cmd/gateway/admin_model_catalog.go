@@ -44,15 +44,17 @@ type modelCatalogResponse struct {
 }
 
 type modelContextLimit struct {
-	Slug          string `json:"slug"`
-	ContextTokens int64  `json:"context_tokens"`
+	CodingIncompatible bool   `json:"coding_incompatible,omitempty"`
+	Slug               string `json:"slug"`
+	ContextTokens      int64  `json:"context_tokens"`
 }
 
 type modelCatalogModel struct {
-	Slug          string                 `json:"slug"`
-	DisplayName   string                 `json:"display_name"`
-	ContextTokens int64                  `json:"context_tokens"`
-	Reasoning     *modelCatalogReasoning `json:"reasoning,omitempty"`
+	CodingIncompatible bool                   `json:"coding_incompatible,omitempty"`
+	Slug               string                 `json:"slug"`
+	DisplayName        string                 `json:"display_name"`
+	ContextTokens      int64                  `json:"context_tokens"`
+	Reasoning          *modelCatalogReasoning `json:"reasoning,omitempty"`
 }
 
 type modelCatalogReasoning struct {
@@ -152,8 +154,9 @@ func modelContextLimitsFromSnapshot(
 	limits := make([]modelContextLimit, 0, len(records))
 	for _, record := range records {
 		limits = append(limits, modelContextLimit{
-			Slug:          record.CanonicalModelID,
-			ContextTokens: record.ContextTokens,
+			Slug:               record.CanonicalModelID,
+			ContextTokens:      record.ContextTokens,
+			CodingIncompatible: record.CodingIncompatible,
 		})
 	}
 	return limits
@@ -209,17 +212,12 @@ func modelCatalogModelsFromSnapshot(
 	resolved := make([]modelCatalogModel, len(models))
 	now := modelCatalogNow().UTC()
 	for i, model := range models {
-		var contextTokens int64
-		if record, ok := snapshot.Model(
-			pricing.ProviderBaseten,
-			model.Slug,
-		); ok {
-			contextTokens = record.ContextTokens
-		}
+		record, _ := snapshot.Model(pricing.ProviderBaseten, model.Slug)
 		resolved[i] = modelCatalogModel{
-			Slug:          model.Slug,
-			DisplayName:   basetenModelDisplayName(snapshot, model.Slug),
-			ContextTokens: contextTokens,
+			Slug:               model.Slug,
+			DisplayName:        basetenModelDisplayName(snapshot, model.Slug),
+			ContextTokens:      record.ContextTokens,
+			CodingIncompatible: record.CodingIncompatible,
 			Reasoning: modelCatalogReasoningFromSnapshot(
 				snapshot,
 				model.Slug,

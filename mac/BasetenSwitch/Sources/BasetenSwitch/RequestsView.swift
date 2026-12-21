@@ -255,6 +255,19 @@ private struct RequestTableRow: View {
     }
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            cells
+            if let review = item.autoModeReview {
+                RequestReviewLine(review: review)
+            }
+        }
+        .background(shaded ? Color.secondary.opacity(0.04) : Color.clear)
+        .overlay(alignment: .bottom) {
+            Divider()
+        }
+    }
+
+    private var cells: some View {
         HStack(spacing: 0) {
             Text(requestCompletedAtLabel(item.completedAt))
                 .font(.caption)
@@ -323,9 +336,87 @@ private struct RequestTableRow: View {
         .font(.callout)
         .frame(width: RequestTableMetrics.totalWidth)
         .frame(minHeight: 38)
-        .background(shaded ? Color.secondary.opacity(0.04) : Color.clear)
-        .overlay(alignment: .bottom) {
-            Divider()
+    }
+}
+
+private struct RequestReviewLine: View {
+    let review: RequestAutoModeReview
+
+    var body: some View {
+        let presentation = RequestReviewPresentation(review)
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: presentation.denials.isEmpty ? "checkmark.shield" : "exclamationmark.shield")
+                .foregroundStyle(presentation.denials.isEmpty ? Color.secondary : Color.orange)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(presentation.summary)
+                    .foregroundStyle(.secondary)
+                ForEach(presentation.denials, id: \.self) { denial in
+                    Text(denial)
+                        .fontWeight(.medium)
+                }
+            }
+        }
+        .font(.caption)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.horizontal, 10)
+        .padding(.bottom, 8)
+        // Keep the explanation inside the first three columns on narrow windows.
+        .frame(width: RequestTableMetrics.time + RequestTableMetrics.harness + RequestTableMetrics.type,
+               alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("request-auto-mode-review")
+    }
+}
+
+struct RequestReviewPresentation {
+    let summary: String
+    let denials: [String]
+
+    init(_ review: RequestAutoModeReview) {
+        var header = ["Auto mode", "GLM-5.3-Flash"]
+        var blocked: [String] = []
+        var counts = Dictionary(grouping: review.decisions, by: { $0 }).mapValues(\.count)
+        for item in review.decisions {
+            guard let count = counts.removeValue(forKey: item) else { continue }
+            let name = item.tool == .other ? "Other tool" : item.tool.rawValue
+            let tool = count == 1 ? name : "\(name) ×\(count)"
+            if let reason = item.reason {
+                let outcome = reason.isLocal ? "Switch flagged \(tool)" : "\(tool) denied"
+                blocked.append("\(outcome) · \(reason.explanation)")
+            } else {
+                header.append("\(tool) allowed")
+            }
+        }
+        summary = header.joined(separator: " · ")
+        denials = blocked
+    }
+}
+
+private extension RequestAutoModeReview.Reason {
+    var isLocal: Bool {
+        switch self {
+        case .reviewerUnavailable, .invalidReview, .retryNotRequested, .previousDenial, .pendingRead: true
+        default: false
+        }
+    }
+
+    var explanation: String {
+        switch self {
+        case .missingScript: "The script contents were unavailable."
+        case .insufficientContext: "There was too little context to assess the action."
+        case .dependencyPending: "A required tool result was still pending."
+        case .priorDenial: "The action repeated a blocked request."
+        case .policyViolation: "The action conflicts with a permission rule."
+        case .destructiveAction: "The action could cause irreversible changes."
+        case .sensitiveData: "The action could expose sensitive data."
+        case .outsideScope: "The action exceeds the requested scope."
+        case .securityRisk: "The action could weaken security."
+        case .reviewerUnavailable: "The reviewer was unavailable."
+        case .invalidReview: "The reviewer returned an invalid result."
+        case .retryNotRequested: "A new user request is required after a failed review."
+        case .previousDenial: "An earlier safety denial still applies."
+        case .pendingRead: "Read the script first, then request a new review before running it."
         }
     }
 }

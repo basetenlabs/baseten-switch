@@ -128,6 +128,7 @@ final class BasetenSwitchState: ObservableObject {
     @Published private(set) var pendingClaudeModelPicker:
         PendingClaudeModelPickerMutation?
     @Published private(set) var claudeModelPickerNotice: String?
+    @Published private(set) var claudeModelPickerSyncError: String?
     @Published private(set) var claudeModelPickerWarnings: [String] = []
     @Published private(set) var claudeModelPickerDiagnostics:
         ClaudeModelPickerDiagnostics?
@@ -135,6 +136,8 @@ final class BasetenSwitchState: ObservableObject {
     @Published private(set) var claudeModelPickerDiagnosticsError: String?
     let claudeDesktopRestart: ClaudeDesktopRestart
     private var desktopModelEditStartedAt: Date?
+    @Published private(set) var connections: [ConnectionClient: ClientConnectionStatus] = [:]
+    @Published private(set) var changingConnection: ConnectionClient?
     @Published private(set) var claudeCodeReviewerStatus: ClaudeCodeReviewerStatus?
     @Published private(set) var savingClaudeCodeReviewer = false
     @Published private(set) var claudeReviewerChangeStartedAt: [String: Date] = [:]
@@ -225,6 +228,7 @@ final class BasetenSwitchState: ObservableObject {
             || pendingClaudeModelPicker != nil
             || pendingClaudeDesktop != nil
             || savingClaudeCodeReviewer
+            || changingConnection != nil
     }
     var hasFallback: Bool {
         clients.contains { $0.enabled && $0.fallbackActive }
@@ -805,6 +809,7 @@ final class BasetenSwitchState: ObservableObject {
             return
         }
         claudeModelPickerDiagnostics = diagnostics
+        if diagnostics.userFileSync == "synced" { claudeModelPickerSyncError = nil }
         claudeModelPickerDiagnosticsLoading = false
         claudeModelPickerDiagnosticsError = nil
     }
@@ -1023,7 +1028,7 @@ final class BasetenSwitchState: ObservableObject {
     }
 
     var canMutateRouting: Bool {
-        guard gatewayUp,
+        guard changingConnection == nil, gatewayUp,
               canMutate,
               mutationRecoveryAllowsRouting,
               let snapshot = routingSnapshot else { return false }
@@ -1666,7 +1671,7 @@ final class BasetenSwitchState: ObservableObject {
     }
 
     var canMutateClaudeModelPicker: Bool {
-        guard gatewayUp,
+        guard changingConnection == nil, gatewayUp,
               canMutate,
               mutationRecoveryAllowsRouting,
               let snapshot = routingSnapshot else { return false }
@@ -1720,7 +1725,7 @@ final class BasetenSwitchState: ObservableObject {
             explicitAlias: alias) else {
             if result.timedOut {
                 lastError = "The model picker preview timed out."
-            } else if let failure = ClaudeModelPickerContextMinimumFailure(
+            } else if let failure = ClaudeModelPickerEligibilityFailure(
                 json: result.standardOutput,
                 status: result.status) {
                 lastError = failure.message
@@ -1755,7 +1760,7 @@ final class BasetenSwitchState: ObservableObject {
                 json: result.standardOutput) else {
             if result.timedOut {
                 lastError = "The model picker setup preview timed out."
-            } else if let failure = ClaudeModelPickerContextMinimumFailure(
+            } else if let failure = ClaudeModelPickerEligibilityFailure(
                 json: result.standardOutput,
                 status: result.status) {
                 lastError = failure.message
@@ -1797,6 +1802,7 @@ final class BasetenSwitchState: ObservableObject {
             kind: kind,
             phase: .applying)
         claudeModelPickerNotice = nil
+        claudeModelPickerSyncError = nil
         claudeModelPickerWarnings = []
         scheduleReconciling(
             key: "claude-model-picker",
@@ -1871,7 +1877,9 @@ final class BasetenSwitchState: ObservableObject {
            primaryReceipt?.applied == true,
            primaryReceipt?.reconciliationRequired == true,
            reconciliationAction == "claude_picker_sync",
-           primaryReceipt?.errorCode == "settings_sync_failed" {
+           primaryReceipt?.errorCode == "settings_sync_failed",
+           primaryReceipt?.pickerIssue == nil {
+            // The CLI already retried transient version checks before returning a picker issue.
             markReconciling(operationID: pending.operationID)
             await refreshAfterMutation()
             if let updatedSnapshot = routingSnapshot,
@@ -1943,9 +1951,13 @@ final class BasetenSwitchState: ObservableObject {
             claudeModelPickerNotice = claudeModelPickerSuccessMessage(kind)
         } else {
             claudeModelPickerNotice = nil
-            if primaryResult.timedOut {
+            if finalReceiptIdentityMatches,
+               let issue = claudeModelPickerIssueMessage(receipt?.pickerIssue) {
+                claudeModelPickerSyncError = issue
+                lastError = nil
+            } else if primaryResult.timedOut {
                 lastError = "The Claude Code model picker change timed out and could not be confirmed."
-            } else if let failure = ClaudeModelPickerContextMinimumFailure(
+            } else if let failure = ClaudeModelPickerEligibilityFailure(
                 json: finalResult.standardOutput,
                 status: finalResult.status) {
                 lastError = failure.message
@@ -1959,6 +1971,48 @@ final class BasetenSwitchState: ObservableObject {
             key: "claude-model-picker",
             operationID: pending.operationID)
         pendingClaudeModelPicker = nil
+    }
+
+    // MARK: - Client connections
+
+    func refreshConnection(_ client: ConnectionClient) async {
+        guard changingConnection != client, canMutate, gatewayUp else { return }
+        let result = await executeCLI([client.command, "connection", "status"], timeout: 10)
+        guard !Task.isCancelled, changingConnection != client else { return }
+        connections[client] = result.succeeded ? .read(result) : .unavailable
+        if client == .claudeCode, connections[client]?.state == .disconnected {
+            claudeModelPickerSyncError = nil
+        }
+    }
+
+    func canApply(_ change: ConnectionChange) -> Bool {
+        canMutateRouting && !hasAnyConfigMutation
+            && routingSnapshot?.token == change.token
+            && connections[change.client] == change.status
+    }
+
+    func requestConnection(_ change: ConnectionChange) {
+        guard canApply(change) else { return }
+        changingConnection = change.client
+        lastError = nil
+        Task {
+            defer { changingConnection = nil }
+            let result = await executeCLI(change.arguments, timeout: 30)
+            await refreshAfterMutation()
+            let check = await executeCLI([change.client.command, "connection", "status"], timeout: 10)
+            let current: ClientConnectionStatus = check.succeeded ? .read(check) : .unavailable
+            connections[change.client] = current
+            let receipt = ClientConnectionStatus.read(result)
+            let confirmed = result.succeeded && change.confirmed(by: receipt) && change.confirmed(by: current)
+            if !confirmed { lastError = receipt.failureMessage(change.client) }
+            if change.client == .claudeCode {
+                if confirmed {
+                    claudeModelPickerSyncError = claudeModelPickerIssueMessage(receipt.pickerIssue)
+                }
+                await readClaudeCodeReviewerStatus()
+                requestClaudeModelPickerDiagnosticsRefresh()
+            }
+        }
     }
 
     // MARK: - Claude Auto mode reviewer
@@ -1997,6 +2051,7 @@ final class BasetenSwitchState: ObservableObject {
             await readClaudeCodeReviewerStatus()
             let statusMatches = claudeCodeReviewerStatus.map {
                 $0.model == (enabled ? claudeReviewerPreset : "") && !$0.settingsPending
+                    && ($0.serverReview ?? false) == enabled
             } == true
             let receipt = attempt.receipt
             let confirmed = attempt.result.succeeded && receipt?.operationID == operationID
@@ -2044,7 +2099,7 @@ final class BasetenSwitchState: ObservableObject {
             + ["--dry-run", "--json"]
         let result = await executeCLI(arguments, timeout: 10)
         if !result.timedOut,
-           let failure = ClaudeModelPickerContextMinimumFailure(
+           let failure = ClaudeModelPickerEligibilityFailure(
                json: result.standardOutput, status: result.status) {
             lastError = failure.message
             return nil

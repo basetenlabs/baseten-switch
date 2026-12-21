@@ -105,6 +105,7 @@ struct RuntimeProfile: Equatable {
             "BASETEN_SWITCH_PRIVATE_RUNTIME": "1",
             "BASETEN_SWITCH_OAUTH_PROFILE": "baseten-switch-preview",
             "BASETEN_SWITCH_CLAUDE_SETTINGS": root.appendingPathComponent("claude/settings.json").path,
+            "BASETEN_SWITCH_CODEX_HOME": root.appendingPathComponent("codex").path,
             "BASETEN_SWITCH_BACKUP_DIR": root.appendingPathComponent("backups").path,
             "BASETEN_SWITCH_GATEWAY_TOKEN": "baseten-switch-local-gateway-preview",
             "BASETEN_SWITCH_LAUNCHD": "off",

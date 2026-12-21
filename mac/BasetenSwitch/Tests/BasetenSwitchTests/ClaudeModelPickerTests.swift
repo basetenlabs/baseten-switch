@@ -236,7 +236,7 @@ private actor PickerPreviewFailureRunner: CLIRunning {
         let data = try! JSONSerialization.data(withJSONObject: [
             "ok": false,
             "error": [
-                "code": ClaudeModelPickerContextMinimumFailure.code,
+                "code": ClaudeModelPickerEligibilityFailure.contextCode,
                 "message": "Choose a model with at least 200000 tokens.",
                 "retryable": false,
             ],
@@ -269,7 +269,7 @@ private actor PickerMutationContextFailureRunner: CLIRunning {
             "applied": false,
             "reconciliation_required": false,
             "error": [
-                "code": ClaudeModelPickerContextMinimumFailure.code,
+                "code": ClaudeModelPickerEligibilityFailure.contextCode,
                 "message": "Choose a model with at least 200000 tokens.",
                 "retryable": false,
             ],
@@ -293,13 +293,18 @@ private actor PickerMutationContextFailureRunner: CLIRunning {
 
 private actor PickerSettingsRecoveryRunner: CLIRunning {
     private(set) var requests: [CLIExecutionRequest] = []
+    private var issue: String?
+
+    init(issue: String? = nil) { self.issue = issue }
+
+    func recover() { issue = nil }
 
     func run(_ request: CLIExecutionRequest) async -> CLIExecutionResult {
         requests.append(request)
         if request.arguments.suffix(4).elementsEqual([
             "claude", "picker", "status", "--json",
         ]) {
-            return pickerDiagnosticsResult()
+            return pickerDiagnosticsResult(userFileSync: issue == nil ? "synced" : "out_of_sync")
         }
         let operationID = argumentValue(
             "--operation-id",
@@ -310,8 +315,9 @@ private actor PickerSettingsRecoveryRunner: CLIRunning {
         let operation = syncing
             ? "sync_claude_picker"
             : "add_claude_picker_model"
-        let object: [String: Any] = [
-            "ok": syncing,
+        let synced = syncing && issue == nil
+        var object: [String: Any] = [
+            "ok": synced,
             "operation_id": operationID,
             "operation": operation,
             "client": "claude-code",
@@ -320,19 +326,23 @@ private actor PickerSettingsRecoveryRunner: CLIRunning {
             "desired_config_hash": "sha256:picker-updated",
             "active_config_hash": "sha256:picker-updated",
             "active_token": "picker-boot:2",
-            "applied": true,
-            "reconciliation_required": !syncing,
+            "applied": !syncing || synced,
+            "reconciliation_required": !synced,
             "reconciliation_action": syncing ? "" : "claude_picker_sync",
-            "outcome": syncing ? "applied" : "settings_sync_pending",
-            "error": syncing ? NSNull() : [
-                "code": "settings_sync_failed",
-                "message": "settings sync pending",
-                "retryable": true,
-            ],
+            "outcome": synced ? "applied" : "settings_sync_pending",
         ]
+        if !synced {
+            var error: [String: Any] = [
+                "code": "settings_sync_failed",
+                "message": "raw process diagnostic",
+                "retryable": true,
+            ]
+            error["picker_issue"] = issue
+            object["error"] = error
+        }
         let data = try! JSONSerialization.data(withJSONObject: object)
         return CLIExecutionResult(
-            status: syncing ? 0 : 1,
+            status: synced ? 0 : 1,
             standardOutput: String(decoding: data, as: UTF8.self),
             standardError: "",
             timedOut: false)
@@ -443,6 +453,24 @@ private final class PickerLoginItemService: LoginItemServicing {
 }
 
 final class ClaudeModelPickerTests: XCTestCase {
+    func testBlockedSyncAllowsEditsOnlyForVerifiedRows() throws {
+        let result = pickerDiagnosticsResult(userFileSync: "blocked")
+        let data = Data(result.standardOutput.utf8)
+        var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        func permitsEdits() throws -> Bool {
+            let json = try JSONSerialization.data(withJSONObject: fields)
+            let diagnostics = try XCTUnwrap(
+                ClaudeModelPickerDiagnostics(json: String(decoding: json, as: UTF8.self)))
+            return diagnostics.permitsRowEdits
+        }
+
+        XCTAssertFalse(try permitsEdits())
+        fields["can_preserve_rows"] = true
+        XCTAssertTrue(try permitsEdits())
+        fields["replacement_mode"] = "blocked"
+        XCTAssertFalse(try permitsEdits())
+    }
+
     func testClientStatusDecodesOrderedAliasOnlyPickerProjection() throws {
         let client = try XCTUnwrap(ClientStatus(dict: [
             "name": "claude-code",
@@ -1245,8 +1273,7 @@ final class ClaudeModelPickerTests: XCTestCase {
     }
 
     @MainActor
-    func testSettingsPendingUsesPickerSyncInsteadOfGenericReconcile()
-        async throws {
+    private func pickerRecoveryState(runner: PickerSettingsRecoveryRunner) -> BasetenSwitchState {
         let initial = adminStatus(
             generation: 1,
             hash: "sha256:picker-initial",
@@ -1265,8 +1292,7 @@ final class ClaudeModelPickerTests: XCTestCase {
             updated,
             updated,
         ])
-        let runner = PickerSettingsRecoveryRunner()
-        let state = BasetenSwitchState(
+        return BasetenSwitchState(
             variant: AppVariant.resolve(
                 infoDictionary: [:],
                 homeDirectory: "/tmp/baseten-switch-picker-recovery-tests",
@@ -1279,7 +1305,12 @@ final class ClaudeModelPickerTests: XCTestCase {
             cliRunner: runner,
             loginItemService: PickerLoginItemService(),
             startPolling: false)
+    }
 
+    @MainActor
+    func testSettingsPendingUsesPickerSyncInsteadOfGenericReconcile() async {
+        let runner = PickerSettingsRecoveryRunner()
+        let state = pickerRecoveryState(runner: runner)
         await state.refresh()
         state.ensureModelCatalogLoaded()
         await state.waitForModelCatalogRefresh()
@@ -1300,6 +1331,35 @@ final class ClaudeModelPickerTests: XCTestCase {
         XCTAssertNil(state.lastError)
         XCTAssertEqual(state.claudeModelPickerNotice, "Added to /model.")
         state.stop()
+    }
+
+    @MainActor
+    func testPickerTimeoutDoesNotReplaySyncAndClearsAfterRecovery() async {
+        let runner = PickerSettingsRecoveryRunner(issue: "claude_version_timeout")
+        let state = pickerRecoveryState(runner: runner)
+        defer { state.stop() }
+        await state.refresh()
+        state.ensureModelCatalogLoaded()
+        await state.waitForModelCatalogRefresh()
+        await state.setClaudeModelPicker(.add(slug: "org/b", alias: nil))
+        let requests = await runner.requests
+        XCTAssertFalse(requests.contains { $0.arguments.contains("sync") })
+        XCTAssertEqual(state.clients.first?.modelPicker?.models.map(\.alias), ["a", "b"])
+        let message = "The Claude Code version check timed out twice. Your /model list hasn’t changed."
+        XCTAssertEqual(state.claudeModelPickerSyncError, message)
+        XCTAssertNil(state.lastError)
+
+        await state.setClaudeModelPicker(.sync(convertReplacementMode: false))
+        XCTAssertEqual(state.claudeModelPickerSyncError, message)
+        XCTAssertNil(state.claudeModelPickerNotice)
+        XCTAssertNil(state.pendingClaudeModelPicker)
+        XCTAssertNil(state.lastError)
+
+        await runner.recover()
+        await state.setClaudeModelPicker(.sync(convertReplacementMode: false))
+        XCTAssertNil(state.claudeModelPickerSyncError)
+        XCTAssertNotNil(state.claudeModelPickerNotice)
+        XCTAssertNil(state.lastError)
     }
 
     @MainActor
