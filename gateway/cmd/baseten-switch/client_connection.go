@@ -13,10 +13,11 @@ import (
 // The app needs saved connection state, never the URLs, credentials or
 // backup values that the adapters may include in their terminal output.
 type clientConnection struct {
-	State    string `json:"state"`
-	Enabled  bool   `json:"enabled"`
-	Revision string `json:"revision"`
-	Error    string `json:"error,omitempty"`
+	State       string `json:"state"`
+	Enabled     bool   `json:"enabled"`
+	Revision    string `json:"revision"`
+	Error       string `json:"error,omitempty"`
+	PickerIssue string `json:"picker_issue,omitempty"`
 }
 
 func cmdClientConnection(client string, args []string, out io.Writer) int {
@@ -68,7 +69,7 @@ func runClientConnection(client string, args []string) clientConnection {
 	case disconnect && before.State == "disconnected", !disconnect && before.State == "connected" && before.Enabled:
 		return before
 	default:
-		rc := apply(disconnect)
+		rc, pickerErr := apply(disconnect)
 		after, _ := inspectClientConnection(client, path)
 		// Restoring the user's other gateway/profile leaves a conflict
 		// for the next connection, but is a successful disconnect.
@@ -78,6 +79,11 @@ func runClientConnection(client string, args []string) clientConnection {
 		}
 		if rc != 0 || !applied {
 			after.Error = "update_failed"
+		} else if pickerErr != nil {
+			after.PickerIssue = pickerVersionIssue(pickerErr)
+			if after.PickerIssue == "" {
+				after.PickerIssue = "settings_sync_failed"
+			}
 		}
 		return after
 	}
@@ -90,7 +96,7 @@ func connectionRevision(cfg, settings *safefile.Snapshot) string {
 	return sha256Hex(fmt.Appendf(nil, "%q %v %q %v", cfg.ResolvedPath, cfg.Identity, settings.ResolvedPath, settings.Identity))
 }
 
-func inspectClientConnection(client, path string) (clientConnection, func(bool) int) {
+func inspectClientConnection(client, path string) (clientConnection, func(bool) (int, error)) {
 	unavailable := clientConnection{State: "unavailable", Error: "unavailable"}
 	snap, err := safefile.Read(path)
 	var f config.File
@@ -131,14 +137,14 @@ func inspectClientConnection(client, path string) (clientConnection, func(bool) 
 			status.State = "conflict"
 		}
 		status.Revision = connectionRevision(snap, settings)
-		return status, func(disconnect bool) int {
+		return status, func(disconnect bool) (int, error) {
 			if snap.Verify() != nil {
-				return 1
+				return 1, nil
 			}
 			a.confirmedSettings = settings
 			a.out = io.Discard
 			if disconnect {
-				return a.off()
+				return a.off(), nil
 			}
 			return a.connect()
 		}
@@ -160,15 +166,15 @@ func inspectClientConnection(client, path string) (clientConnection, func(bool) 
 			status.State = "conflict"
 		}
 	}
-	return status, func(disconnect bool) int {
+	return status, func(disconnect bool) (int, error) {
 		if snap.Verify() != nil || profile.Verify() != nil {
-			return 1
+			return 1, nil
 		}
 		a.confirmedOverlay = profile
 		a.out = io.Discard
 		if disconnect {
-			return a.off()
+			return a.off(), nil
 		}
-		return a.installProfile(snap)
+		return a.installProfile(snap), nil
 	}
 }

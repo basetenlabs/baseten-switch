@@ -16,6 +16,12 @@ struct ClientConnectionStatus: Decodable, Equatable {
     let enabled: Bool
     let revision: String?
     let error: String?
+    let pickerIssue: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case state, enabled, revision, error
+        case pickerIssue = "picker_issue"
+    }
 
     static let unavailable = Self(state: .unavailable, enabled: false, revision: nil, error: nil)
 
@@ -24,6 +30,7 @@ struct ClientConnectionStatus: Decodable, Equatable {
         self.enabled = enabled
         self.revision = revision
         self.error = error
+        self.pickerIssue = nil
     }
 
     static func read(_ result: CLIExecutionResult) -> Self {

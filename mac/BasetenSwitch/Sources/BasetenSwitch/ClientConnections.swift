@@ -219,6 +219,9 @@ struct ClientConnections: View {
         }
         let routing = state.confirmedGlobalRoutingEnabled
         if code {
+            if page != .client(.claudeCode), let issue = state.claudeModelPickerSyncError {
+                return ("Connected", issue + " Retry sync in Switch’s Claude Code settings.", .attention)
+            }
             return ("Connected", routing ? "New sessions use your saved model mappings."
                     : "New sessions use native Claude models while routing overrides are off.", .ready)
         }

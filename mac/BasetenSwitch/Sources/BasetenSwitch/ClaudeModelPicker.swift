@@ -777,6 +777,24 @@ func claudeModelPickerMoveDownCommand(
     ]
 }
 
+// Only display known causes. Raw process errors can include local file paths.
+func claudeModelPickerIssueMessage(_ issue: String?) -> String? {
+    switch issue {
+    case "claude_version_timeout":
+        "The Claude Code version check timed out twice. Your /model list hasn’t changed."
+    case "claude_not_found":
+        "Switch couldn’t find Claude Code. Check that it’s installed."
+    case "claude_version_unsupported":
+        "Syncing /model requires Claude Code 2.1.243 or later."
+    case "claude_version_failed":
+        "Switch couldn’t read the Claude Code version. Check that Claude Code opens normally."
+    case "settings_sync_failed":
+        "Switch couldn’t update Claude Code’s /model list."
+    default:
+        nil
+    }
+}
+
 func claudeModelPickerMutationConfirmed(
     _ kind: ClaudeModelPickerMutationKind,
     status: ClaudeModelPickerStatus?
@@ -1057,6 +1075,13 @@ struct ClaudeModelPickerSectionView: View {
 
     @ViewBuilder
     private var diagnosticsSection: some View {
+        if let error = state.claudeModelPickerSyncError {
+            Label(error, systemImage: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("claude-picker-sync-error")
+        }
         if state.claudeModelPickerDiagnosticsLoading {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)

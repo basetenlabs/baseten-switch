@@ -128,6 +128,7 @@ final class BasetenSwitchState: ObservableObject {
     @Published private(set) var pendingClaudeModelPicker:
         PendingClaudeModelPickerMutation?
     @Published private(set) var claudeModelPickerNotice: String?
+    @Published private(set) var claudeModelPickerSyncError: String?
     @Published private(set) var claudeModelPickerWarnings: [String] = []
     @Published private(set) var claudeModelPickerDiagnostics:
         ClaudeModelPickerDiagnostics?
@@ -808,6 +809,7 @@ final class BasetenSwitchState: ObservableObject {
             return
         }
         claudeModelPickerDiagnostics = diagnostics
+        if diagnostics.userFileSync == "synced" { claudeModelPickerSyncError = nil }
         claudeModelPickerDiagnosticsLoading = false
         claudeModelPickerDiagnosticsError = nil
     }
@@ -1800,6 +1802,7 @@ final class BasetenSwitchState: ObservableObject {
             kind: kind,
             phase: .applying)
         claudeModelPickerNotice = nil
+        claudeModelPickerSyncError = nil
         claudeModelPickerWarnings = []
         scheduleReconciling(
             key: "claude-model-picker",
@@ -1874,7 +1877,9 @@ final class BasetenSwitchState: ObservableObject {
            primaryReceipt?.applied == true,
            primaryReceipt?.reconciliationRequired == true,
            reconciliationAction == "claude_picker_sync",
-           primaryReceipt?.errorCode == "settings_sync_failed" {
+           primaryReceipt?.errorCode == "settings_sync_failed",
+           primaryReceipt?.pickerIssue == nil {
+            // The CLI already retried transient version checks before returning a picker issue.
             markReconciling(operationID: pending.operationID)
             await refreshAfterMutation()
             if let updatedSnapshot = routingSnapshot,
@@ -1946,7 +1951,11 @@ final class BasetenSwitchState: ObservableObject {
             claudeModelPickerNotice = claudeModelPickerSuccessMessage(kind)
         } else {
             claudeModelPickerNotice = nil
-            if primaryResult.timedOut {
+            if finalReceiptIdentityMatches,
+               let issue = claudeModelPickerIssueMessage(receipt?.pickerIssue) {
+                claudeModelPickerSyncError = issue
+                lastError = nil
+            } else if primaryResult.timedOut {
                 lastError = "The Claude Code model picker change timed out and could not be confirmed."
             } else if let failure = ClaudeModelPickerEligibilityFailure(
                 json: finalResult.standardOutput,
@@ -1971,6 +1980,9 @@ final class BasetenSwitchState: ObservableObject {
         let result = await executeCLI([client.command, "connection", "status"], timeout: 10)
         guard !Task.isCancelled, changingConnection != client else { return }
         connections[client] = result.succeeded ? .read(result) : .unavailable
+        if client == .claudeCode, connections[client]?.state == .disconnected {
+            claudeModelPickerSyncError = nil
+        }
     }
 
     func canApply(_ change: ConnectionChange) -> Bool {
@@ -1990,13 +2002,15 @@ final class BasetenSwitchState: ObservableObject {
             let check = await executeCLI([change.client.command, "connection", "status"], timeout: 10)
             let current: ClientConnectionStatus = check.succeeded ? .read(check) : .unavailable
             connections[change.client] = current
+            let receipt = ClientConnectionStatus.read(result)
+            let confirmed = result.succeeded && change.confirmed(by: receipt) && change.confirmed(by: current)
+            if !confirmed { lastError = receipt.failureMessage(change.client) }
             if change.client == .claudeCode {
+                if confirmed {
+                    claudeModelPickerSyncError = claudeModelPickerIssueMessage(receipt.pickerIssue)
+                }
                 await readClaudeCodeReviewerStatus()
                 requestClaudeModelPickerDiagnosticsRefresh()
-            }
-            let receipt = ClientConnectionStatus.read(result)
-            if !result.succeeded || !change.confirmed(by: receipt) || !change.confirmed(by: current) {
-                lastError = receipt.failureMessage(change.client)
             }
         }
     }

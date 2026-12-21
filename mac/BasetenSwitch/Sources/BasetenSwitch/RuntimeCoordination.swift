@@ -583,6 +583,7 @@ struct GlobalMutationReceipt: Equatable, Sendable {
     var warnings: [String]
     var errorCode: String
     var errorMessage: String
+    let pickerIssue: String?
     var errorRetryable: Bool
 
     init?(json: String) {
@@ -615,6 +616,7 @@ struct GlobalMutationReceipt: Equatable, Sendable {
         let error = dict["error"] as? [String: Any]
         errorCode = error?["code"] as? String ?? ""
         errorMessage = error?["message"] as? String ?? ""
+        pickerIssue = error?["picker_issue"] as? String
         errorRetryable = error?["retryable"] as? Bool ?? false
     }
 }

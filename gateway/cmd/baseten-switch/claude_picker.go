@@ -149,7 +149,7 @@ func isPickerManualResolution(err error) bool {
 var (
 	claudePickerLookPath       = exec.LookPath
 	claudePickerCommand        = boundedClaudePickerCommand
-	claudePickerVersionTimeout = 2 * time.Second
+	claudePickerVersionTimeout = 8 * time.Second
 	fetchClaudePickerCatalog   = func(adminAddr string) (claudePickerCatalogResponse, error) {
 		var response claudePickerCatalogResponse
 		err := getJSON(adminAddr, "/v1/admin/model-catalog?local_only=true", &response)
@@ -178,6 +178,8 @@ func (b *boundedOutputBuffer) Write(p []byte) (int, error) {
 
 func boundedClaudePickerCommand(ctx context.Context, path string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, path, args...)
+	// A wrapper's descendants may keep the output pipe open after cancellation.
+	cmd.WaitDelay = 250 * time.Millisecond
 	var out boundedOutputBuffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out
@@ -754,6 +756,11 @@ func (a *claudeAdapter) syncPickerSettings(opts pickerSyncOptions) error {
 	if err != nil {
 		return err
 	}
+	if a.modelPickerEnabled() && opts.requireVersion {
+		if err := checkClaudeModelPickerVersion(); err != nil {
+			return err
+		}
+	}
 	lock, err := a.acquireSettingsMutationLock()
 	if err != nil {
 		return err
@@ -761,11 +768,6 @@ func (a *claudeAdapter) syncPickerSettings(opts pickerSyncOptions) error {
 	defer lock.close()
 	if current, _, readErr := readExactConfig(a.configPath); readErr != nil || !bytes.Equal(current, projection.raw) {
 		return fmt.Errorf("picker config changed before settings lock acquisition; retry sync")
-	}
-	if a.modelPickerEnabled() && opts.requireVersion {
-		if err := checkClaudeModelPickerVersion(); err != nil {
-			return err
-		}
 	}
 	root, snap, err := readClaudeSettings(a.settingsPath)
 	if err != nil {
@@ -853,35 +855,64 @@ func (a *claudeAdapter) syncPickerSettings(opts pickerSyncOptions) error {
 	return nil
 }
 
+type pickerVersionError struct {
+	code string
+	error
+}
+
+func (e *pickerVersionError) Unwrap() error { return e.error }
+
+func pickerVersionIssue(err error) string {
+	var issue *pickerVersionError
+	if errors.As(err, &issue) {
+		return issue.code
+	}
+	return ""
+}
+
 func checkClaudeModelPickerVersion() error {
+	failure := func(code, format string, args ...any) error {
+		return &pickerVersionError{code, fmt.Errorf(format, args...)}
+	}
 	path, err := claudePickerLookPath("claude")
 	if err != nil {
-		return fmt.Errorf("Claude Code %s+ is required: %w", claudeModelPickerMinVersion, err)
+		return failure("claude_not_found", "Claude Code %s+ is required: %w", claudeModelPickerMinVersion, err)
 	}
 	if !filepath.IsAbs(path) {
-		return fmt.Errorf("Claude Code version probe resolved a relative executable %q", path)
+		return failure("claude_version_failed", "Claude Code version probe resolved a relative executable %q", path)
 	}
 	resolvedPath, err := filepath.EvalSymlinks(path)
 	if err != nil {
-		return fmt.Errorf("resolve Claude Code executable %q: %w", path, err)
+		return failure("claude_version_failed", "resolve Claude Code executable %q: %w", path, err)
 	}
 	info, err := os.Stat(resolvedPath)
 	if err != nil || !info.Mode().IsRegular() || info.Mode()&0o111 == 0 {
-		return fmt.Errorf("Claude Code executable %q is not an executable regular file", resolvedPath)
+		return failure("claude_version_failed", "Claude Code executable %q is not an executable regular file", resolvedPath)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), claudePickerVersionTimeout)
-	defer cancel()
-	out, err := claudePickerCommand(ctx, resolvedPath, "--version")
+	// Retry only a timed-out version check. Never repeat a settings write.
+	var out []byte
+	for attempt := 1; attempt <= 2; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), claudePickerVersionTimeout)
+		out, err = claudePickerCommand(ctx, resolvedPath, "--version")
+		timedOut := ctx.Err() == context.DeadlineExceeded
+		cancel()
+		if !timedOut {
+			break
+		}
+		if attempt == 2 {
+			return failure("claude_version_timeout", "Claude Code version check timed out twice after %s per attempt", claudePickerVersionTimeout)
+		}
+	}
 	if err != nil {
-		return fmt.Errorf("probe Claude Code version: %w", err)
+		return failure("claude_version_failed", "probe Claude Code version: %w", err)
 	}
 	if len(out) > claudeModelPickerVersionOutputLimit {
-		return fmt.Errorf("Claude Code version output exceeds %d bytes", claudeModelPickerVersionOutputLimit)
+		return failure("claude_version_failed", "Claude Code version output exceeds %d bytes", claudeModelPickerVersionOutputLimit)
 	}
 	re := regexp.MustCompile(`\b(\d+)\.(\d+)\.(\d+)\b`)
 	m := re.FindSubmatch(out)
 	if len(m) != 4 {
-		return fmt.Errorf("could not parse Claude Code version from bounded output")
+		return failure("claude_version_failed", "could not parse Claude Code version from bounded output")
 	}
 	want := []int{2, 1, 243}
 	got := make([]int, 3)
@@ -893,7 +924,7 @@ func checkClaudeModelPickerVersion() error {
 			return nil
 		}
 		if got[i] < want[i] {
-			return fmt.Errorf("Claude Code %s+ is required; found %d.%d.%d", claudeModelPickerMinVersion, got[0], got[1], got[2])
+			return failure("claude_version_unsupported", "Claude Code %s+ is required; found %d.%d.%d", claudeModelPickerMinVersion, got[0], got[1], got[2])
 		}
 	}
 	return nil
@@ -918,7 +949,7 @@ func (a *claudeAdapter) picker(args []string, stdout io.Writer) int {
 		receiptState, casErr := a.checkPickerCAS(opts)
 		if casErr != nil {
 			if opts.JSON {
-				emitPickerMutation(stdout, opts, "sync_claude_picker", "", a, receiptState, false, false, "config_conflict", casErr.Error())
+				emitPickerMutation(stdout, opts, "sync_claude_picker", "", a, receiptState, false, false, "config_conflict", casErr)
 				return 1
 			}
 			fmt.Fprintf(a.out, "claude picker sync: %v\n", casErr)
@@ -930,14 +961,14 @@ func (a *claudeAdapter) picker(args []string, stdout io.Writer) int {
 				if isPickerManualResolution(err) {
 					outcome = "manual_resolution_required"
 				}
-				emitPickerMutation(stdout, opts, "sync_claude_picker", "", a, receiptState, false, true, outcome, err.Error())
+				emitPickerMutation(stdout, opts, "sync_claude_picker", "", a, receiptState, false, true, outcome, err)
 				return 1
 			}
 			fmt.Fprintf(a.out, "claude picker sync: %v\n", err)
 			return 1
 		}
 		if opts.JSON {
-			emitPickerMutation(stdout, opts, "sync_claude_picker", "", a, receiptState, true, false, "applied", "")
+			emitPickerMutation(stdout, opts, "sync_claude_picker", "", a, receiptState, true, false, "applied", nil)
 			return 0
 		}
 		fmt.Fprintln(stdout, "claude picker: synced")
@@ -1429,7 +1460,7 @@ func emitPickerSettingsFailure(opts mutationOptions, stdout, humanOut io.Writer,
 		result.ReconciliationAction = "mutation_reconcile_then_claude_picker_sync"
 	}
 	result.Outcome = "settings_sync_pending"
-	result.Error = &mutationError{Code: "settings_sync_failed", Message: err.Error(), Retryable: true}
+	result.Error = &mutationError{Code: "settings_sync_failed", Message: err.Error(), Retryable: true, PickerIssue: pickerVersionIssue(err)}
 	if opts.JSON {
 		emitMutationResult(stdout, result)
 	} else if result.ReconciliationAction == "mutation_reconcile_then_claude_picker_sync" {
@@ -1569,9 +1600,9 @@ func pickerTerminalReplayRequest(args []string) (mutationOptions, journaledMutat
 	return opts, spec, nil
 }
 
-func emitPickerMutation(out io.Writer, opts mutationOptions, operation, target string, a *claudeAdapter, before *pickerReceiptState, applied, reconciliation bool, outcome, message string) {
+func emitPickerMutation(out io.Writer, opts mutationOptions, operation, target string, a *claudeAdapter, before *pickerReceiptState, applied, reconciliation bool, outcome string, cause error) {
 	result := mutationResult{
-		OK: message == "", OperationID: opts.OperationID, Operation: operation, Requested: true,
+		OK: cause == nil, OperationID: opts.OperationID, Operation: operation, Requested: true,
 		RequestedTarget: target, Client: a.clientName, Key: "model_picker",
 		ConfigPath: a.configPath, Applied: applied, ReconciliationRequired: reconciliation,
 		Outcome: outcome,
@@ -1587,13 +1618,13 @@ func emitPickerMutation(out io.Writer, opts mutationOptions, operation, target s
 		result.ActiveToken = current.activeToken()
 		result.ActiveConfigHash = current.ActiveConfigHash
 	}
-	if message != "" {
+	if cause != nil {
 		retryable := reconciliation
 		if outcome == "manual_resolution_required" {
 			result.ReconciliationAction = "manual_claude_settings_resolution"
 			retryable = false
 		}
-		result.Error = &mutationError{Code: outcome, Message: message, Retryable: retryable}
+		result.Error = &mutationError{Code: outcome, Message: cause.Error(), Retryable: retryable, PickerIssue: pickerVersionIssue(cause)}
 	}
 	emitMutationResult(out, result)
 }
@@ -1769,7 +1800,14 @@ func doctorModelPickerCheck(add addCheck, a *claudeAdapter) {
 	}
 	if status.Enabled {
 		if err := checkClaudeModelPickerVersion(); err != nil {
-			add("claude", "model_picker", docFail, err.Error(), "upgrade Claude Code, then run 'baseten-switch claude picker sync'")
+			fix := "check 'claude --version'"
+			switch pickerVersionIssue(err) {
+			case "claude_version_unsupported":
+				fix = "upgrade Claude Code"
+			case "claude_not_found":
+				fix = "install Claude Code or check PATH"
+			}
+			add("claude", "model_picker", docFail, err.Error(), fix+", then run 'baseten-switch claude picker sync'")
 			return
 		}
 	}

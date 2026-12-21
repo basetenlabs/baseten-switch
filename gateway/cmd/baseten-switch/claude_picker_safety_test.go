@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -801,8 +802,80 @@ func TestPickerVersionProbeReportsMissingExecutable(t *testing.T) {
 	oldLook := claudePickerLookPath
 	t.Cleanup(func() { claudePickerLookPath = oldLook })
 	claudePickerLookPath = func(string) (string, error) { return "", os.ErrNotExist }
-	if err := checkClaudeModelPickerVersion(); err == nil || !strings.Contains(err.Error(), claudeModelPickerMinVersion) {
+	if err := checkClaudeModelPickerVersion(); pickerVersionIssue(err) != "claude_not_found" || !strings.Contains(err.Error(), claudeModelPickerMinVersion) {
 		t.Fatalf("missing executable error = %v", err)
+	}
+}
+
+func TestPickerVersionProbeDoesNotRetryPermanentFailures(t *testing.T) {
+	for _, tc := range []struct {
+		output string
+		err    error
+		issue  string
+	}{
+		{"untrusted output", os.ErrPermission, "claude_version_failed"},
+		{"untrusted output", nil, "claude_version_failed"},
+		{"2.1.242 untrusted output", nil, "claude_version_unsupported"},
+	} {
+		stubPickerVersion(t, "")
+		attempts := 0
+		claudePickerCommand = func(context.Context, string, ...string) ([]byte, error) {
+			attempts++
+			return []byte(tc.output), tc.err
+		}
+		err := checkClaudeModelPickerVersion()
+		if pickerVersionIssue(err) != tc.issue || attempts != 1 || strings.Contains(err.Error(), "untrusted output") {
+			t.Fatalf("want %s after one attempt, got attempts=%d err=%v", tc.issue, attempts, err)
+		}
+	}
+}
+
+func TestPickerVersionProbeLeavesSettingsUnlockedAndRechecksConfig(t *testing.T) {
+	env, a := prepareManagedPicker(t, true)
+	stubPickerVersion(t, "")
+	claudePickerCommand = func(context.Context, string, ...string) ([]byte, error) {
+		lock, err := a.acquireSettingsMutationLock()
+		if err != nil {
+			t.Fatalf("settings lock held during version check: %v", err)
+		}
+		lock.close()
+		if err := config.SetClientModelPicker(env.cfgPath, "claude-code", &config.ModelPicker{Enabled: false}); err != nil {
+			t.Fatal(err)
+		}
+		return []byte("2.1.243"), nil
+	}
+	if err := a.syncModelPicker(true); err == nil || !strings.Contains(err.Error(), "config changed") || pickerVersionIssue(err) != "" {
+		t.Fatalf("expected a config conflict after the version check, got %v", err)
+	}
+}
+
+func TestPickerVersionProbeRetriesAfterTimeout(t *testing.T) {
+	stubPickerVersion(t, "")
+	claudePickerVersionTimeout = 20 * time.Millisecond
+	attempts := 0
+	claudePickerCommand = func(ctx context.Context, _ string, args ...string) ([]byte, error) {
+		attempts++
+		if len(args) != 1 || args[0] != "--version" {
+			t.Fatalf("unexpected probe arguments: %v", args)
+		}
+		if attempts == 1 {
+			<-ctx.Done()
+			return nil, os.ErrProcessDone
+		}
+		if ctx.Err() != nil {
+			t.Fatal("retry used the expired context")
+		}
+		return []byte("2.1.243 (Claude Code)"), nil
+	}
+	if err := checkClaudeModelPickerVersion(); err != nil || attempts != 2 {
+		t.Fatalf("version check attempts=%d err=%v", attempts, err)
+	}
+}
+
+func TestPickerVersionProbeBoundsInheritedPipeWait(t *testing.T) {
+	// The wrapper exits successfully but its child keeps stdout open.
+	if _, err := boundedClaudePickerCommand(context.Background(), "/bin/sh", "-c", "sleep 2 &"); err != exec.ErrWaitDelay {
+		t.Fatalf("expected bounded wait for inherited output pipe, got %v", err)
 	}
 }
 
@@ -817,9 +890,13 @@ func TestPickerVersionProbeTimeout(t *testing.T) {
 		claudePickerLookPath, claudePickerCommand, claudePickerVersionTimeout = oldLook, oldCommand, oldTimeout
 	})
 	claudePickerLookPath = func(string) (string, error) { return bin, nil }
-	claudePickerCommand = boundedClaudePickerCommand
+	attempts := 0
+	claudePickerCommand = func(ctx context.Context, path string, args ...string) ([]byte, error) {
+		attempts++
+		return boundedClaudePickerCommand(ctx, path, args...)
+	}
 	claudePickerVersionTimeout = 20 * time.Millisecond
-	if err := checkClaudeModelPickerVersion(); err == nil {
-		t.Fatal("expected bounded version timeout")
+	if err := checkClaudeModelPickerVersion(); pickerVersionIssue(err) != "claude_version_timeout" || attempts != 2 {
+		t.Fatalf("expected two bounded timeouts, got attempts=%d err=%v", attempts, err)
 	}
 }

@@ -431,7 +431,8 @@ func TestPickerSettingsFailureAfterAppliedConfigHasPickerSyncAction(t *testing.T
 	}
 	if receipt.OK || !receipt.Applied || !receipt.ReconciliationRequired ||
 		receipt.ReconciliationAction != "claude_picker_sync" || receipt.Outcome != "settings_sync_pending" ||
-		receipt.Error == nil || receipt.Error.Code != "settings_sync_failed" {
+		receipt.Error == nil || receipt.Error.Code != "settings_sync_failed" ||
+		receipt.Error.PickerIssue != "claude_version_unsupported" {
 		t.Fatalf("mutation receipt = %+v", receipt)
 	}
 	if _, err := readMutationTerminal(env.cfgPath, "settings-failure"); err != nil {

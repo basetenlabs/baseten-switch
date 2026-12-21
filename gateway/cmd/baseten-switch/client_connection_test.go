@@ -2,11 +2,15 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/basetenlabs/baseten-switch/gateway/internal/config"
 )
 
 func connectionCommand(t *testing.T, client, state, failure string, args ...string) clientConnection {
@@ -54,6 +58,64 @@ func TestClientConnectionClaude(t *testing.T) {
 	}
 	if !bytes.Equal(fileBytes(t, env.cfgPath), original) {
 		t.Fatal("connecting changed routing or reviewer preferences")
+	}
+}
+
+func TestClientConnectionPickerTimeoutAndRecovery(t *testing.T) {
+	env := newSubagentTestEnv(t, false)
+	if err := os.Remove(env.settings); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SetClientModelPicker(env.cfgPath, "claude-code", &config.ModelPicker{
+		Enabled: true, Models: []config.ModelPickerModel{{Alias: "claude-baseten-glm-5-2"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	original := fileBytes(t, env.cfgPath)
+	stubPickerVersion(t, "2.1.243")
+	working := claudePickerCommand
+	claudePickerVersionTimeout = 10 * time.Millisecond
+	attempts := 0
+	claudePickerCommand = func(ctx context.Context, _ string, _ ...string) ([]byte, error) {
+		attempts++
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	off := connectionCommand(t, "claude", "disconnected", "", "status")
+	on := connectionCommand(t, "claude", "connected", "", "connect", "--revision", off.Revision)
+	if on.PickerIssue != "claude_version_timeout" || attempts != 2 {
+		t.Fatalf("expected a connected client with a picker timeout after two probes, got %q in %d", on.PickerIssue, attempts)
+	}
+	connected := fileBytes(t, env.settings)
+	if bytes.Contains(connected, []byte("\"modelPicker\"")) {
+		t.Fatal("timeout wrote picker settings")
+	}
+	a, err := newClaudeAdapterFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	rc := a.picker([]string{"sync", "--json", "--operation-id", "retry-picker"}, &out)
+	var result mutationResult
+	if rc != 1 || json.Unmarshal(out.Bytes(), &result) != nil || result.Applied ||
+		result.Error == nil || result.Error.Code != "settings_sync_failed" ||
+		result.Error.PickerIssue != "claude_version_timeout" || attempts != 4 {
+		t.Fatal("retry did not report the exhausted version check")
+	}
+	if !bytes.Equal(connected, fileBytes(t, env.settings)) {
+		t.Fatal("failed retry changed Claude settings")
+	}
+	claudePickerCommand = working
+	out.Reset()
+	if a.picker([]string{"sync", "--json", "--operation-id", "retry-after-recovery"}, &out) != 0 {
+		t.Fatal("sync after recovery failed")
+	}
+	status, err := a.currentPickerStatus()
+	if err != nil || status.UserFileSync != "synced" || status.InstalledRows != 1 {
+		t.Fatal("recovery did not install exactly one configured row")
+	}
+	if !bytes.Equal(original, fileBytes(t, env.cfgPath)) {
+		t.Fatal("sync changed the gateway configuration")
 	}
 }
 

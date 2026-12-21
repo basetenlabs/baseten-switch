@@ -153,7 +153,7 @@ private actor ConnectionRunner: CLIRunning {
         let output: String
         if args == ["claude", "connection", "connect", "--revision", "first"] {
             connected = apply
-            output = #"{"state":"connected","revision":"second","enabled":true}"#
+            output = #"{"state":"connected","revision":"second","enabled":true,"picker_issue":"claude_version_timeout"}"#
         } else if args == ["claude", "connection", "status"] {
             output = connected
                 ? #"{"state":"connected","revision":"second","enabled":true}"#
@@ -2533,6 +2533,8 @@ final class RuntimeCoordinationTests: XCTestCase {
             XCTAssertEqual(state.claudeCodeReviewerStatus?.connected, applied)
             XCTAssertEqual(state.claudeCodeReviewerStatus?.model, "")
             XCTAssertEqual(state.lastError == nil, applied)
+            XCTAssertEqual(state.claudeModelPickerSyncError, applied
+                ? "The Claude Code version check timed out twice. Your /model list hasn’t changed." : nil)
             if applied { XCTAssertFalse(state.canApply(request)) }
             let commands = await runner.commands
             XCTAssertEqual(commands.filter { $0.contains("connect") }, [request.arguments])

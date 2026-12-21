@@ -136,7 +136,8 @@ func cmdClaude(args []string) int {
 	}
 	switch args[0] {
 	case "on", "start":
-		return a.connect()
+		rc, _ := a.connect()
+		return rc
 	case "off", "stop":
 		return a.off()
 	case "status":
@@ -812,14 +813,15 @@ func claudeBackupTargetSafe(bak *claudeBackup, snap *safefile.Snapshot) bool {
 
 // --- on ---------------------------------------------------------------------
 
-func (a *claudeAdapter) connect() int {
+func (a *claudeAdapter) connect() (int, error) {
 	rc := a.on()
 	if rc == 0 && a.modelPickerEnabled() {
 		if err := a.syncModelPicker(true); err != nil {
 			fmt.Fprintf(a.out, "claude on: model picker pending: %v\n", err)
+			return rc, err
 		}
 	}
-	return rc
+	return rc, nil
 }
 
 func (a *claudeAdapter) on() int {
