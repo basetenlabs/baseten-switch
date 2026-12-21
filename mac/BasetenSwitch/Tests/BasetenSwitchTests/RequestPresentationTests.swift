@@ -189,6 +189,30 @@ final class RequestPresentationTests: XCTestCase {
                 + "and routed it to Anthropic.")
     }
 
+    func testReviewerStatusSeparatesFailuresFromDenialsAndUnrelatedFlashRequests() throws {
+        var item = requestItem()
+        item.servedModel = claudeReviewerPreset
+        item.status = 503
+        XCTAssertNil(item.claudeReviewOutcome)
+        item.requestClassification = RequestClassification(
+            kind: "claude_auto_permission_check", detector: "claude_auto_v1", routingAction: "baseten")
+        XCTAssertEqual(item.claudeReviewOutcome, .failed)
+        item.status = 200
+        XCTAssertEqual(item.claudeReviewOutcome, .reviewed)
+
+        for reason in ["reviewer_unavailable", "invalid_review"] {
+            let failed = try reviewedRequest([
+                ["tool": "Bash", "decision": "deny", "reason": reason],
+            ])
+            XCTAssertFalse(failed.isError)
+            XCTAssertEqual(failed.claudeReviewOutcome, .failed)
+        }
+        let denied = try reviewedRequest([
+            ["tool": "Bash", "decision": "deny", "reason": "policy_violation"],
+        ])
+        XCTAssertEqual(denied.claudeReviewOutcome, .reviewed)
+    }
+
     func testBundledReviewKeepsPermissionAndHTTPResultsSeparate() throws {
         let item = try reviewedRequest([
             ["tool": "Read", "decision": "allow"],

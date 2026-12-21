@@ -19,8 +19,6 @@ The first public release supports macOS 13 or newer on Apple Silicon and Intel.
 brew install basetenlabs/baseten/baseten-switch
 baseten-switch setup
 baseten-switch up --install
-baseten-switch claude on
-baseten-switch doctor --probe
 ```
 
 The fully qualified Homebrew command adds Baseten's public tap and installs
@@ -32,9 +30,9 @@ release includes a universal macOS artifact for Apple Silicon and Intel.
 `baseten auth login` when needed, and creates the initial configuration.
 It never overwrites an existing configuration. `up --install` installs the
 user launch agents, starts the local gateway, installs Baseten Switch.app in
-`~/Applications`, and opens the app. `claude on` connects new Claude Code
-sessions to the gateway. The final command checks the complete request path
-with a small live request.
+`~/Applications`, and opens the app. In **Overview → Clients**, choose the
+client you want to connect. To check the request path with a small live
+request, run `baseten-switch doctor --probe`.
 
 By default, Baseten Switch uses the current
 [Baseten CLI profile](https://docs.baseten.co/reference/cli/baseten/auth) for
@@ -110,10 +108,15 @@ baseten-switch pi uninstall
 
 ## Claude Code
 
-`baseten-switch claude on` saves the previous Claude Code environment values,
-points new sessions at Baseten Switch, enables deferred tool loading, and
-enables Claude Code's attribution block for compatibility with Anthropic's
-Auto mode checks. Restart Claude Code after enabling or disabling the integration.
+Open **Clients → Claude** and choose **Connect…** next to Claude Code.
+Review the settings, then choose **Connect**. If Claude Code uses another
+gateway, Switch asks before replacing it. You can also run
+`baseten-switch claude on`.
+
+Switch backs up the settings it changes and enables deferred tool loading
+and attribution. New sessions use Switch. Restart only the open sessions
+you want to update. Connecting leaves your Auto mode review preference
+unchanged.
 
 The experimental GLM-5.3-Flash reviewer is off by default. You can opt in
 separately for Claude Code and the Claude Desktop Code tab. Review requests
@@ -123,7 +126,8 @@ including local file edits, can run without a reviewer request.
 
 To opt in, connect Claude Code and turn on Routing Overrides. Open
 **Clients → Claude** and enable **Claude Code** under **Auto mode review**.
-Start a new Claude Code session after turning the reviewer on or off.
+New Claude Code sessions pick up the change. Restart only the open
+sessions you want to update.
 The CLI also supports `baseten-switch claude reviewer on|off|status`.
 
 Supported Claude clients can request a review as part of a Baseten
@@ -136,10 +140,11 @@ has a verdict. If the response has no review, Switch asks GLM-5.3-Flash
 to evaluate the proposed actions. This adds a separate Baseten inference
 call for each batch of tools.
 
-Existing standalone reviewer selections stay in place after an upgrade.
-To opt in to server review, turn the reviewer off and back on for that
-client, or run its `reviewer on` command again. Clients that send
-separate checks keep their existing review routes.
+If you already use Flash, upgrading Switch keeps your review settings.
+Choose **Use server review** under the client you want to update, or
+run its `reviewer on` command again. This keeps review on and lets Switch
+check actions before they reach Claude on supported requests. For the
+Desktop Code tab, apply the updated profile and restart Claude Desktop.
 
 New installations also append the configured Baseten rows to Claude Code's
 `/model` picker. Claude continues to own and update its native model choices.
@@ -176,7 +181,9 @@ Picker add, remove, and reorder operations do not delete routing aliases or
 change a running Claude Code session. Reopen `/model` after a change, and
 restart Claude Code if the picker has not refreshed.
 
-To restore the Claude Code setting that existed before setup:
+Choose **Disconnect…** to restore your previous settings for new sessions.
+If the settings have changed since setup, Switch removes only the entries
+it still manages. You can also disconnect from Terminal.
 
 ```sh
 baseten-switch claude off
@@ -185,13 +192,14 @@ baseten-switch claude off
 ## Claude Desktop Beta
 
 Open **Clients → Claude → Claude Desktop** in Switch. Use **Manage models** to choose the
-Baseten models offered to Claude, then choose **Connect Claude Desktop…**. Switch
+Baseten models offered to Claude, then choose **Connect…**. Switch
 prepares the local gateway, validates Claude's configuration, and asks before
 restarting Claude. Save your work, then choose **Restart and connect**. Switch
 backs up the affected configuration files, creates a named gateway configuration,
 and opens Claude. Saved settings and an observed gateway connection are reported
 separately. If Claude has not connected, finish its startup prompts and choose
-**Check again**.
+**Check again**. **Gateway verified** means Claude requested the current
+model list after launch. A model request is a separate check.
 
 Switch supports automatic setup with or without the reviewer on Claude Desktop
 **18.35363.2**, **18.57950.1**, **19.9903.1**, and **19.39161.1**. On **2.42304.0**, **3.6556.1**,
@@ -228,7 +236,7 @@ Use `baseten-switch claude-desktop reviewer off` to disable review.
 
 Desktop **19.39161.1** can request server review with the selected
 Baseten model in the Code tab. Earlier supported Desktop versions
-use standalone checks.
+ask for reviews separately.
 
 Each selected model has a stable, opaque discovery ID, with its model name shown
 separately. Removing a model prevents new requests using either its discovery ID
@@ -277,9 +285,20 @@ is stopped. CLI model edits made while it is stopped remain saved until applied.
 
 ## Codex CLI
 
-Codex support is opt-in. Install
-[Codex CLI](https://github.com/openai/codex), start Baseten Switch,
-and create its managed profile:
+Install [Codex CLI](https://github.com/openai/codex). In Switch, open
+**Clients → Codex**, select a model, and choose **Set up profile…**.
+Confirm **Create profile**. If the Codex connection is disabled, enabling
+it can briefly interrupt running Claude Code requests. Switch will warn
+you before making that change.
+
+With routing overrides on, choose **Start session…**, pick a project
+folder, and choose **Open in Terminal**. Switch launches Codex with the
+`baseten` profile in `~/.codex` for that session. Your default Codex
+setup and the desktop app stay unchanged. Choose **Remove profile…**
+to undo setup. If a different profile already uses that name, Switch
+asks you to move or rename it before continuing.
+
+You can also set up and start a session from the command line.
 
 ```sh
 baseten-switch codex on

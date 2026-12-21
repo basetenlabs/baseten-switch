@@ -23,6 +23,10 @@ struct SystemClaudeDesktopApplication: ClaudeDesktopApplicationControlling {
 
     var isRunning: Bool { applications.contains { !$0.isTerminated } }
 
+    var runningSince: Date? {
+        applications.filter { !$0.isTerminated }.compactMap(\.launchDate).max()
+    }
+
     func installation() -> ClaudeDesktopInstallation? {
         guard
             let url = applications.first?.bundleURL
@@ -57,6 +61,12 @@ struct SystemClaudeDesktopApplication: ClaudeDesktopApplicationControlling {
 struct ClaudeDesktopSetupRequest: Equatable {
     let installation: ClaudeDesktopInstallation
     let connection: ClaudeDesktopConnectionSettings
+    let models: [ClaudeModelPickerRow]
+
+    func matches(_ status: ClaudeDesktopStatus?) -> Bool {
+        guard let status, status.gatewayReady, status.authState == "ready" else { return false }
+        return connection == status.connectionSettings && models == status.modelPicker.models
+    }
 }
 
 enum ClaudeDesktopSetupPhase: Equatable {
@@ -99,6 +109,11 @@ final class ClaudeDesktopSetup: ObservableObject {
         self.discoveryTimeout = discoveryTimeout
     }
 
+    func profileMatches(_ connection: ClaudeDesktopConnectionSettings) -> Bool {
+        let version = connection.serverReviewEligible ? application.installation()?.version : nil
+        return store.isConfigured(connection: connection, appVersion: version)
+    }
+
     func load(connection: ClaudeDesktopConnectionSettings) {
         switch phase {
         case .applying, .confirming: return
@@ -108,13 +123,12 @@ final class ClaudeDesktopSetup: ObservableObject {
         loadedConnection = connection
         switch phase {
         case .ready, .configured:
-            let version = connection.serverReviewEligible ? application.installation()?.version : nil
-            phase = store.isConfigured(connection: connection, appVersion: version) ? .configured : .ready
+            phase = profileMatches(connection) ? .configured : .ready
         default: break
         }
     }
 
-    func prepare(connection: ClaudeDesktopConnectionSettings) {
+    func prepare(connection: ClaudeDesktopConnectionSettings, models: [ClaudeModelPickerRow] = []) {
         guard !phase.isWorking else { return }
         loadedConnection = connection
         guard let installation = application.installation() else {
@@ -125,7 +139,7 @@ final class ClaudeDesktopSetup: ObservableObject {
             try store.validate(appVersion: installation.version, connection: connection)
             phase = .confirming(
                 ClaudeDesktopSetupRequest(
-                    installation: installation, connection: connection))
+                    installation: installation, connection: connection, models: models))
         } catch {
             phase = .unavailable(error.localizedDescription)
         }
@@ -217,9 +231,6 @@ final class ClaudeDesktopSetup: ObservableObject {
     private func hasFreshDiscovery(
         _ status: ClaudeDesktopStatus?, isCurrent: Bool, since: Date, now: Date
     ) -> Bool {
-        isCurrent && status?.gatewayReady == true
-            && status?.modelDiscovery.map {
-                $0.lastServedAt >= since && $0.lastServedAt <= now.addingTimeInterval(5)
-            } == true && application.isRunning
+        isCurrent && status?.hasCurrentDiscovery(since: since, now: now) == true && application.isRunning
     }
 }

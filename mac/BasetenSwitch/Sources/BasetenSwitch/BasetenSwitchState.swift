@@ -135,6 +135,8 @@ final class BasetenSwitchState: ObservableObject {
     @Published private(set) var claudeModelPickerDiagnosticsError: String?
     let claudeDesktopRestart: ClaudeDesktopRestart
     private var desktopModelEditStartedAt: Date?
+    @Published private(set) var connections: [ConnectionClient: ClientConnectionStatus] = [:]
+    @Published private(set) var changingConnection: ConnectionClient?
     @Published private(set) var claudeCodeReviewerStatus: ClaudeCodeReviewerStatus?
     @Published private(set) var savingClaudeCodeReviewer = false
     @Published private(set) var claudeReviewerChangeStartedAt: [String: Date] = [:]
@@ -225,6 +227,7 @@ final class BasetenSwitchState: ObservableObject {
             || pendingClaudeModelPicker != nil
             || pendingClaudeDesktop != nil
             || savingClaudeCodeReviewer
+            || changingConnection != nil
     }
     var hasFallback: Bool {
         clients.contains { $0.enabled && $0.fallbackActive }
@@ -1023,7 +1026,7 @@ final class BasetenSwitchState: ObservableObject {
     }
 
     var canMutateRouting: Bool {
-        guard gatewayUp,
+        guard changingConnection == nil, gatewayUp,
               canMutate,
               mutationRecoveryAllowsRouting,
               let snapshot = routingSnapshot else { return false }
@@ -1666,7 +1669,7 @@ final class BasetenSwitchState: ObservableObject {
     }
 
     var canMutateClaudeModelPicker: Bool {
-        guard gatewayUp,
+        guard changingConnection == nil, gatewayUp,
               canMutate,
               mutationRecoveryAllowsRouting,
               let snapshot = routingSnapshot else { return false }
@@ -1959,6 +1962,43 @@ final class BasetenSwitchState: ObservableObject {
             key: "claude-model-picker",
             operationID: pending.operationID)
         pendingClaudeModelPicker = nil
+    }
+
+    // MARK: - Client connections
+
+    func refreshConnection(_ client: ConnectionClient) async {
+        guard changingConnection != client, canMutate, gatewayUp else { return }
+        let result = await executeCLI([client.command, "connection", "status"], timeout: 10)
+        guard !Task.isCancelled, changingConnection != client else { return }
+        connections[client] = result.succeeded ? .read(result) : .unavailable
+    }
+
+    func canApply(_ change: ConnectionChange) -> Bool {
+        canMutateRouting && !hasAnyConfigMutation
+            && routingSnapshot?.token == change.token
+            && connections[change.client] == change.status
+    }
+
+    func requestConnection(_ change: ConnectionChange) {
+        guard canApply(change) else { return }
+        changingConnection = change.client
+        lastError = nil
+        Task {
+            defer { changingConnection = nil }
+            let result = await executeCLI(change.arguments, timeout: 30)
+            await refreshAfterMutation()
+            let check = await executeCLI([change.client.command, "connection", "status"], timeout: 10)
+            let current: ClientConnectionStatus = check.succeeded ? .read(check) : .unavailable
+            connections[change.client] = current
+            if change.client == .claudeCode {
+                await readClaudeCodeReviewerStatus()
+                requestClaudeModelPickerDiagnosticsRefresh()
+            }
+            let receipt = ClientConnectionStatus.read(result)
+            if !result.succeeded || !change.confirmed(by: receipt) || !change.confirmed(by: current) {
+                lastError = receipt.failureMessage(change.client)
+            }
+        }
     }
 
     // MARK: - Claude Auto mode reviewer

@@ -96,6 +96,13 @@ struct ClaudeDesktopStatus: Equatable, Sendable {
         configured && enabled && runtimeState == "ready"
             && currentlyBound && desiredMatchesActive
     }
+
+    func hasCurrentDiscovery(since: Date, now: Date = Date()) -> Bool {
+        guard gatewayReady, let discovery = modelDiscovery,
+            discovery.lastServedAt >= since, discovery.lastServedAt <= now.addingTimeInterval(5)
+        else { return false }
+        return modelListRevision == nil || discovery.revision == modelListRevision
+    }
 }
 
 struct ClaudeDesktopModelDiscovery: Equatable, Sendable {
@@ -290,6 +297,94 @@ func discoverableClientNames(_ clients: [ClientStatus]) -> [String] {
     return names.contains("claude-desktop") ? names : names + ["claude-desktop"]
 }
 
+enum ClaudeDesktopConnectionState {
+    case checking, disconnected, pending, waiting, verified, manual, unavailable
+
+    static func resolve(
+        _ status: ClaudeDesktopStatus, profile: ClaudeDesktopProfileState,
+        appVersion: String?, runningSince: Date?, needsRestart: Bool, now: Date = Date()
+    ) -> Self {
+        guard status.configured else { return .disconnected }
+        guard status.gatewayReady, status.authState == "ready" else { return .unavailable }
+        if profile != .applied, let appVersion,
+            !ClaudeDesktopConfigurationStore.supportsAutomaticSetup(appVersion, connection: status.connectionSettings)
+        {
+            return .manual
+        }
+        if profile == .absent { return .disconnected }
+        if profile == .pending || needsRestart { return .pending }
+        guard let runningSince, status.hasCurrentDiscovery(since: runningSince, now: now)
+        else { return .waiting }
+        return .verified
+    }
+
+    var title: String {
+        switch self {
+        case .checking: return "Checking Claude Desktop…"
+        case .disconnected: return "Not connected"
+        case .pending: return "Changes pending"
+        case .waiting: return "Waiting for Claude"
+        case .verified: return "Gateway verified"
+        case .manual: return "Manual setup"
+        case .unavailable: return "Needs attention"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .checking: return "Reading the local gateway settings."
+        case .disconnected: return "Use your selected Baseten models in Claude Desktop."
+        case .pending: return "Restart Claude Desktop to apply your saved settings."
+        case .waiting: return "Finish setup in Claude Desktop, then check again."
+        case .verified: return "Claude Desktop requested the model list from Switch."
+        case .manual: return "This version requires setup in Claude Desktop."
+        case .unavailable: return "Check your local gateway and Baseten sign-in."
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .disconnected: return "minus.circle"
+        case .verified: return "checkmark.circle"
+        case .checking, .waiting, .pending: return "clock"
+        case .manual, .unavailable: return "exclamationmark.triangle"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .verified: return .green
+        case .waiting, .pending, .manual, .unavailable: return .orange
+        case .disconnected, .checking: return .primary
+        }
+    }
+
+    var actionTitle: String {
+        switch self {
+        case .disconnected: return "Connect…"
+        case .pending: return "Apply and restart…"
+        case .waiting: return "Check again"
+        case .manual: return "View guide"
+        case .checking, .verified, .unavailable: return "Manage"
+        }
+    }
+}
+
+@MainActor
+func claudeDesktopConnectionState(_ state: BasetenSwitchState) -> ClaudeDesktopConnectionState {
+    guard state.claudeDesktopStatusError == nil else { return .unavailable }
+    guard let status = state.claudeDesktopStatus else { return .checking }
+    guard status.configured else { return .disconnected }
+    guard state.gatewayUp, state.routingSnapshot?.desiredMatchesActive == true else { return .unavailable }
+    let app = SystemClaudeDesktopApplication()
+    let version = app.installation()?.version
+    let store = ClaudeDesktopConfigurationStore(
+        configurationName: state.variant.channel == .stable ? "Baseten Switch" : "Baseten Switch Preview")
+    return .resolve(
+        status, profile: store.profileState(connection: status.connectionSettings, appVersion: version),
+        appVersion: version, runningSince: app.runningSince, needsRestart: state.claudeDesktopRestart.needsRestart)
+}
+
 struct ClaudeDesktopView: View {
     @ObservedObject var state: BasetenSwitchState
     let isPreview: Bool
@@ -304,6 +399,9 @@ struct ClaudeDesktopView: View {
     @State private var aliasChoices: DesktopAliasChoices?
     @State private var addError: String?
     @State private var preparingConnection = false
+    @State private var showingStandardGuide = false
+    @State private var showingManualGuide = false
+    @State private var confirmingGatewaySetup = false
     @State private var setupNotice: String?
     @State private var copiedSetting: String?
     @State private var manualSetupStartedAt = Date()
@@ -375,13 +473,17 @@ struct ClaudeDesktopView: View {
         .task {
             guard !isPreview else { return }
             state.ensureModelCatalogLoaded()
-            if takeSetupRequest() { beginConnection() }
+            var requestedSetup = takeSetupRequest()
             while !Task.isCancelled {
                 state.requestClaudeDesktopStatusRefresh()
                 await state.waitForClaudeDesktopStatusRefresh()
                 if let connectionSettings { setup.load(connection: connectionSettings) }
                 setup.observe(state.claudeDesktopStatus, isCurrent: statusIsCurrent)
                 if case .configured = setup.phase { restart.setConfigured() }
+                if requestedSetup && !Task.isCancelled {
+                    requestedSetup = false
+                    beginConnection()
+                }
                 do { try await Task.sleep(nanoseconds: 5_000_000_000) } catch { return }
             }
         }
@@ -393,7 +495,19 @@ struct ClaudeDesktopView: View {
                 },
                 set: { if !$0 { setup.cancelRestart() } })
         ) {
-            restartConfirmation
+            if case .confirming(let request) = setup.phase { restartConfirmation(request) }
+        }
+        .sheet(isPresented: $showingManualGuide) { manualGuide }
+        .alert("Prepare the local gateway?", isPresented: $confirmingGatewaySetup) {
+            Button("Cancel", role: .cancel) {}
+            Button("Prepare gateway") { prepareGateway(openModels: true) }
+        } message: {
+            Text("Switch needs to enable the local gateway to manage models. Claude Desktop’s settings and reviewer stay unchanged.")
+        }
+        .alert("Return to standard Claude", isPresented: $showingStandardGuide) {
+            Button("Done", role: .cancel) {}
+        } message: {
+            Text("In Claude Desktop, leave the third-party configuration and use standard Claude sign-in. Switch keeps your model list. Turning off routing overrides doesn’t change Claude Desktop’s mode.")
         }
         .alert("Restart Claude Desktop?", isPresented: Binding(
             get: { restart.phase == .confirming },
@@ -423,215 +537,218 @@ struct ClaudeDesktopView: View {
     }
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Text("Claude Desktop").font(.title2.weight(.semibold))
-                Text("Beta").font(.caption).foregroundStyle(.secondary)
-                    .padding(.horizontal, 6).padding(.vertical, 2)
-                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(.quaternary))
-            }
-            Text("Your Baseten models, available directly in Claude.")
-                .font(.callout).foregroundStyle(.secondary)
+        HStack(spacing: 8) {
+            ClientBrandMark(clientName: "claude-desktop", size: 18)
+            Text("Claude Desktop").font(.title2.weight(.semibold))
+            Text("Beta").font(.caption).foregroundStyle(.secondary)
         }
     }
 
     private var home: some View {
-        VStack(alignment: .leading, spacing: 24) {
-            gatewayCallout
-            if let setupNotice {
-                Text(setupNotice).font(.callout).foregroundStyle(.secondary)
+        let connection = claudeDesktopConnectionState(state)
+        return VStack(alignment: .leading, spacing: 22) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Connection").font(.headline)
+                    Spacer()
+                    Button("Auto mode review", action: openAutoModeReview).buttonStyle(.link)
+                }
+                if connection == .unavailable {
+                    gatewayCallout
+                } else {
+                    connectionRow(connection)
+                }
+                if let setupNotice, connection != .verified {
+                    Text(setupNotice).font(.callout).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if case .unavailable(let message) = setup.phase, connection != .verified {
+                    Text(message).font(.callout).foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if case .failed(let message) = restart.phase, connection != .verified {
+                    Text(message).font(.callout).foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack(spacing: 14) {
+                    if connection == .verified {
+                        Button("View requests", action: viewRequests).buttonStyle(.link)
+                    } else if connection == .waiting {
+                        Button("Open Claude Desktop", action: openClaudeDesktop).buttonStyle(.link)
+                    }
+                    if connection != .checking && connection != .manual {
+                        Button(connection == .waiting ? "Troubleshoot connection" : "Set up manually") {
+                            showManualSetup()
+                        }
+                        .buttonStyle(.link)
+                        .accessibilityIdentifier("claude-desktop-manual-setup")
+                    }
+                }
+                .disabled(isPreview || preparingConnection || setup.phase == .applying)
+            }
+
+            selectedModels
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Gateway mode").font(.headline)
+                Text("Claude Desktop uses Baseten billing and separate local chat history. Routing overrides don’t change this connection.")
+                    .font(.callout).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Button("Open Auto mode review", action: openAutoModeReview)
-                .buttonStyle(.link)
-            automaticSetup
-            selectedModels
+            if connection == .verified || connection == .waiting {
+                DisclosureGroup("Recent activity") { requestEvidence }
+            }
         }
     }
 
-    @ViewBuilder private var automaticSetup: some View {
-        switch setup.phase {
-        case .applying:
-            ProgressView("Configuring and reopening Claude Desktop…")
-                .controlSize(.small)
-        case .waiting, .notObserved:
-            VStack(alignment: .leading, spacing: 18) {
-                Text("Waiting for Claude Desktop").font(.headline)
-                Text("Switch will confirm the connection when Claude requests its model list.")
+    private func connectionRow(_ connection: ClaudeDesktopConnectionState) -> some View {
+        let needsModels = configured.isEmpty && connection == .disconnected
+        let busy = preparingConnection || setup.phase == .applying || restart.phase.isWorking
+        let waiting = setup.phase.isWorking || restart.phase == .waiting
+        let current: ClaudeDesktopConnectionState = waiting && connection == .pending ? .waiting : connection
+        return HStack(spacing: 12) {
+            Image(systemName: current.symbol).foregroundStyle(current.color)
+                .frame(width: 16).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(current.title).font(.body.weight(.medium)).foregroundStyle(current.color)
+                Text(needsModels ? "Choose at least one model to connect." : current.detail)
                     .font(.callout).foregroundStyle(.secondary)
-                VStack(alignment: .leading, spacing: 12) {
-                    Label(
-                        statusIsCurrent && status?.gatewayReady == true
-                            ? "Local gateway is running" : "Local gateway is unavailable",
-                        systemImage: statusIsCurrent && status?.gatewayReady == true
-                            ? "checkmark" : "exclamationmark.triangle")
-                    Label("Connection settings are ready", systemImage: "checkmark")
-                    HStack(spacing: 10) {
-                        ProgressView().controlSize(.small)
-                        Text("Waiting for Claude to load your models…")
-                    }
-                }
-                .font(.callout).padding(18).frame(maxWidth: .infinity, alignment: .leading)
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(.quaternary))
-                if case .notObserved = setup.phase {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Claude hasn’t connected yet").font(.callout.weight(.medium))
-                        Text(
-                            "Open Claude Desktop and finish any startup prompts, then check again. You can also follow the manual setup guide."
-                        )
-                        .font(.callout).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(14).frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
-                }
-                HStack(spacing: 14) {
-                    Button("Open Claude Desktop", action: openClaudeDesktop)
-                        .buttonStyle(.borderedProminent)
-                    Button("Check again", action: checkConnection)
-                    manualSetupButton
-                }
-                .disabled(isPreview)
-            }
-        case .connected where setup.connectionIsConfirmed(by: status, isCurrent: statusIsCurrent):
-            VStack(alignment: .leading, spacing: 18) {
-                Label("Gateway connection confirmed", systemImage: "checkmark.circle.fill")
-                    .font(.headline).foregroundStyle(.green)
-                Text("Your model list is ready. Choose the conversation model in Claude Desktop.")
-                    .font(.callout).foregroundStyle(.secondary)
-                if let discovery = status?.modelDiscovery {
-                    LabeledContent(
-                        "Model list served to Claude",
-                        value:
-                            "\(discovery.modelCount) models"
-                    )
-                    .font(.callout)
-                }
-                requestEvidence
-                HStack(spacing: 14) {
-                    Button("Open Claude Desktop", action: openClaudeDesktop)
-                        .buttonStyle(.borderedProminent)
-                    manualSetupButton
-                    Button("View requests", action: viewRequests).buttonStyle(.link)
-                }
-                .disabled(isPreview)
-            }
-        case .configured, .connected:
-            VStack(alignment: .leading, spacing: 14) {
-                Text("Claude Desktop is configured").font(.headline)
-                Text("Open Claude to use the gateway. Saved settings alone do not confirm a live connection.")
-                    .font(.callout).foregroundStyle(.secondary)
-                requestEvidence
-                HStack(spacing: 14) {
-                    Button("Open Claude Desktop", action: openClaudeDesktop)
-                        .buttonStyle(.borderedProminent)
-                    Button("Reconnect…", action: beginConnection)
-                        .disabled(!canEdit)
-                    manualSetupButton
-                }
-                .disabled(isPreview)
-            }
-        case .unavailable(let message):
-            VStack(alignment: .leading, spacing: 16) {
-                Text("Automatic setup unavailable").font(.headline)
-                Text(message).font(.callout).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: 14) {
-                    Button("Set up manually") { showManualSetup() }
-                        .buttonStyle(.borderedProminent)
-                    Button("Check again", action: beginConnection).disabled(!canEdit)
-                }
             }
-        case .ready, .confirming:
-            VStack(alignment: .leading, spacing: 20) {
-                Text("Connect Claude to your Baseten models").font(.headline)
-                Text(
-                    "Switch will configure Claude Desktop to use your local gateway. Choose which models appear in Claude, then pick a model when you start a chat."
-                )
-                .font(.callout).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Before you connect").font(.callout.weight(.semibold))
-                    Text(
-                        "Claude will use gateway mode, with Baseten billing and separate local chat history. Your existing Claude account history stays in standard mode."
-                    )
-                    Text(
-                        "Claude Desktop needs to restart. You can review the restart before Switch changes Claude’s settings."
-                    )
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if busy || current == .checking {
+                ProgressView().controlSize(.small)
+                    .accessibilityLabel("Checking Claude Desktop")
+            } else if current == .verified {
+                Button("Return to standard…") { showingStandardGuide = true }
+                    .disabled(isPreview)
+            } else {
+                Button(needsModels ? "Choose models…" : current.actionTitle) {
+                    if current == .waiting { checkConnection() } else { beginConnection() }
                 }
-                .font(.callout).fixedSize(horizontal: false, vertical: true)
-                .padding(.vertical, 16).padding(.horizontal, 18)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
-                HStack(spacing: 16) {
-                    Button("Connect Claude Desktop…", action: beginConnection)
-                        .buttonStyle(.borderedProminent)
-                        .disabled(
-                            isPreview || preparingConnection || state.hasAnyConfigMutation
-                                || (state.gatewayUp && !state.canMutateClaudeDesktop)
-                        )
-                        .accessibilityIdentifier("claude-desktop-connect")
-                    manualSetupButton
-                    if preparingConnection { ProgressView().controlSize(.small) }
-                }
+                .buttonStyle(.borderedProminent)
+                .disabled(isPreview || (current != .waiting && state.hasAnyConfigMutation))
+                .accessibilityIdentifier(current == .waiting ? "claude-desktop-check" : "claude-desktop-connect")
             }
         }
+        .padding(14)
+        .desktopGroup()
     }
 
     @ViewBuilder private var autoModeSetupNotice: some View {
         if let reviewer = status?.autoModeReviewer {
             let label = configured.first(where: { $0.slug == reviewer.model })?.label ?? reviewer.model
-            Text("Auto mode reviewer is \(label). Connect or reconnect Claude Desktop, or import the generated configuration file, to apply this setting.")
+            Text("To use \(label) for Auto mode review, import the profile below and restart Claude Desktop.")
                 .font(.callout).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("claude-desktop-auto-mode-reviewer")
         }
     }
 
-    private var manualSetupButton: some View {
-        Button("Set up manually") { showManualSetup() }.buttonStyle(.link)
-            .accessibilityIdentifier("claude-desktop-manual-setup")
-    }
-
     private var selectedModels: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Divider()
+        VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Models ready for Claude Desktop").font(.subheadline.weight(.semibold))
+                Text("Models").font(.headline)
                 Spacer()
-                Button("Manage models", action: showModels).buttonStyle(.link)
-                    .disabled(isPreview || preparingConnection || setup.phase.isWorking)
+                Button("Manage models…", action: showModels).buttonStyle(.link)
+                    .disabled(isPreview || preparingConnection || setup.phase.isWorking || restart.phase.isWorking)
             }
-            if configured.isEmpty {
-                Text("Choose at least one Baseten model before connecting Claude Desktop.")
-                    .font(.callout).foregroundStyle(.secondary)
-            } else {
-                Text(configured.map(\.label).joined(separator: " · "))
-                    .font(.callout).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 0) {
+                if configured.isEmpty {
+                    Text("No models selected").foregroundStyle(.secondary).padding(14)
+                }
+                ForEach(configured) { row in
+                    HStack(spacing: 12) {
+                        Image(systemName: "shippingbox").foregroundStyle(.secondary)
+                            .frame(width: 16).accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(row.label).font(.body.weight(.medium))
+                            Text("Via Baseten").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                    if row.id != configured.last?.id { Divider() }
+                }
             }
+            .desktopGroup()
+            Text("Claude loads this list when it starts.").font(.caption).foregroundStyle(.secondary)
         }
-        .padding(.top, 4)
     }
 
-    private var restartConfirmation: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("Restart Claude Desktop to connect?").font(.headline)
-            Text(
-                "Save your work in Claude before continuing. Switch will configure the gateway and restart Claude Desktop."
-            )
-            .font(.callout).fixedSize(horizontal: false, vertical: true)
-            Text("Your existing configuration will be backed up.")
-                .font(.caption).foregroundStyle(.secondary)
+    private var sheetIcon: some View {
+        ClientBrandMark(clientName: "claude-desktop", size: 20)
+            .frame(width: 36, height: 36)
+            .background(.quaternary, in: RoundedRectangle(cornerRadius: 9))
+    }
+
+    private func restartConfirmation(_ request: ClaudeDesktopSetupRequest) -> some View {
+        let pending = claudeDesktopConnectionState(state) == .pending
+        let reviewer = request.connection.autoModeReviewer.map { reviewer in
+            request.models.first { $0.slug == reviewer.model }?.label ?? reviewer.model
+        }
+        return VStack(alignment: .leading, spacing: 16) {
+            sheetIcon
+            Text(pending ? "Apply changes and restart Claude Desktop?" : "Connect Claude Desktop?")
+                .font(.title3.weight(.semibold))
+            Text("Switch will back up your current setup, apply the Baseten gateway profile and restart Claude Desktop.")
+                .fixedSize(horizontal: false, vertical: true)
+            VStack(spacing: 0) {
+                connectionSummaryValue("Models", "\(request.models.count) selected")
+                Divider()
+                connectionSummaryValue("Baseten reviewer", reviewer ?? "Off")
+            }
+            .desktopGroup()
+            Text("Save your work in Claude before continuing. Gateway mode uses Baseten billing and separate local chat history.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 10) {
                 Spacer()
                 Button("Cancel", role: .cancel) { setup.cancelRestart() }
                     .keyboardShortcut(.cancelAction)
-                Button("Restart and connect") { Task { await setup.connect() } }
-                    .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
-                    .accessibilityIdentifier("claude-desktop-restart-connect")
+                Button(pending ? "Apply and restart" : "Restart and connect") {
+                    confirmConnection(request)
+                }
+                .disabled(preparingConnection)
+                .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                .accessibilityIdentifier("claude-desktop-restart-connect")
             }
         }
+        .padding(24).frame(width: 440)
+    }
+
+    private var manualGuide: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            sheetIcon
+            Text("Set up Claude Desktop manually").font(.title3.weight(.semibold))
+            Text("This version requires a manual profile import.")
+            VStack(alignment: .leading, spacing: 0) {
+                Text("1. Save your gateway profile from Switch.").padding(12)
+                Divider()
+                Text("2. In Claude Desktop, choose Developer › Configure Third-Party Inference and import the profile.")
+                    .padding(12)
+                Divider()
+                Text("3. Apply your changes and restart Claude Desktop.").padding(12)
+            }
+            .desktopGroup()
+            Text("Return to Switch after restarting to check the connection.")
+                .font(.callout).foregroundStyle(.secondary)
+            HStack {
+                Button("Detailed instructions") {
+                    showingManualGuide = false
+                    showManualSetup()
+                }.buttonStyle(.link)
+                Spacer()
+                Button("Cancel", role: .cancel) { showingManualGuide = false }
+                    .keyboardShortcut(.cancelAction)
+                Button("Save profile…") {
+                    showingManualGuide = false
+                    showManualSetup()
+                    exportConfiguration()
+                }
+                .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                .disabled(isPreview || !statusIsCurrent || status?.gatewayReady != true || configured.isEmpty)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
         .padding(24).frame(width: 440)
     }
 
@@ -647,7 +764,9 @@ struct ClaudeDesktopView: View {
             Text(claudeDesktopGatewayDetail(status, statusIsCurrent: statusIsCurrent))
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            if status?.configured == true && (!statusIsCurrent || status?.gatewayReady != true) {
+            if state.claudeDesktopStatusError != nil {
+                Button("Check again", action: checkConnection).disabled(isPreview || preparingConnection)
+            } else if status?.configured == true && (!statusIsCurrent || status?.gatewayReady != true) {
                 if !state.gatewayUp {
                     Button("Start Local Gateway") {
                         guard !isPreview else { return }
@@ -661,7 +780,6 @@ struct ClaudeDesktopView: View {
                     Button("Apply Gateway Setup") { state.requestClaudeDesktop(.setup) }
                         .disabled(!canEdit)
                 }
-                Button("Review Setup") { showManualSetup() }.buttonStyle(.link)
             }
             if status?.authState == "signed_out" || status?.authState == "refresh_failed" {
                 Button(
@@ -895,7 +1013,7 @@ struct ClaudeDesktopView: View {
             .font(.caption).foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
             if status?.configured != true {
-                Button("Prepare local gateway", action: prepareManualGateway)
+                Button("Prepare local gateway") { prepareGateway(openModels: false) }
                     .disabled(isPreview || preparingConnection || state.hasAnyConfigMutation)
                     .accessibilityIdentifier("claude-desktop-setup")
             }
@@ -961,9 +1079,8 @@ struct ClaudeDesktopView: View {
                 HStack(spacing: 12) {
                     Button("Check connection", action: checkConnection)
                         .buttonStyle(.borderedProminent).disabled(isPreview)
-                    if let discovery = status?.modelDiscovery,
-                        discovery.lastServedAt >= manualSetupStartedAt,
-                        statusIsCurrent && status?.gatewayReady == true
+                    if let status, let discovery = status.modelDiscovery,
+                        statusIsCurrent && status.hasCurrentDiscovery(since: manualSetupStartedAt)
                     {
                         Text(
                             "A model list was served at \(discovery.lastServedAt.formatted(date: .omitted, time: .standard))."
@@ -1017,41 +1134,57 @@ struct ClaudeDesktopView: View {
     }
 
     private func beginConnection() {
-        guard !isPreview, !preparingConnection, !setup.phase.isWorking else { return }
-        preparingConnection = true
+        guard !isPreview, !preparingConnection, !setup.phase.isWorking, !state.hasAnyConfigMutation else { return }
         setupNotice = nil
+        guard !configured.isEmpty else { return showModels() }
+        guard let status, status.gatewayReady, statusIsCurrent, status.authState == "ready",
+            state.canMutateClaudeDesktop
+        else {
+            setupNotice = "Check the gateway and Baseten sign-in, then try again."
+            return
+        }
+        if claudeDesktopConnectionState(state) == .manual {
+            showingManualGuide = true
+        } else if restart.needsRestart && setup.profileMatches(status.connectionSettings) {
+            Task { await restart.prepare() }
+        } else {
+            setup.prepare(connection: status.connectionSettings, models: configured)
+        }
+    }
+
+    private func confirmConnection(_ request: ClaudeDesktopSetupRequest) {
+        guard !isPreview, !preparingConnection else { return }
+        preparingConnection = true
         Task {
             defer { preparingConnection = false }
-            guard await ensureGateway() else { return }
-            guard status?.authState == "ready" else {
-                setupNotice = "Sign in to Baseten before connecting Claude Desktop."
+            await state.waitForClaudeDesktopStatusRefresh()
+            state.requestClaudeDesktopStatusRefresh()
+            await state.waitForClaudeDesktopStatusRefresh()
+            guard setup.phase == .confirming(request) else { return }
+            guard state.canMutateClaudeDesktop, statusIsCurrent, request.matches(status) else {
+                setup.cancelRestart()
+                setupNotice = "Claude Desktop settings changed or could not be confirmed. Review them and try again."
                 return
             }
-            guard !configured.isEmpty else {
-                setupNotice = "Choose at least one Baseten model, then return to connect Claude Desktop."
-                page = .models
-                return
-            }
-            guard let connectionSettings else { return }
-            setup.prepare(connection: connectionSettings)
+            await setup.connect()
         }
     }
 
     private func showModels() {
         guard !isPreview, !preparingConnection else { return }
-        preparingConnection = true
-        Task {
-            defer { preparingConnection = false }
-            if await ensureGateway() { page = .models }
+        if statusIsCurrent, status?.gatewayReady == true {
+            page = .models
+        } else {
+            confirmingGatewaySetup = true
         }
     }
 
-    private func prepareManualGateway() {
+    private func prepareGateway(openModels: Bool) {
         guard !isPreview, !preparingConnection else { return }
         preparingConnection = true
         Task {
             defer { preparingConnection = false }
-            _ = await ensureGateway()
+            if await ensureGateway(), openModels { page = .models }
         }
     }
 
@@ -1075,14 +1208,19 @@ struct ClaudeDesktopView: View {
     }
 
     private func checkConnection() {
-        guard !isPreview else { return }
+        guard !isPreview, !preparingConnection else { return }
         if case .connection = page {
             setup.beginManualVerification(since: manualSetupStartedAt)
         }
+        preparingConnection = true
         Task {
+            defer { preparingConnection = false }
             state.requestClaudeDesktopStatusRefresh()
             await state.waitForClaudeDesktopStatusRefresh()
             setup.observe(state.claudeDesktopStatus, isCurrent: statusIsCurrent)
+            setupNotice = claudeDesktopConnectionState(state) == .waiting
+                ? "No new model list request yet. Open the model picker in Claude Desktop, then check again."
+                : nil
         }
     }
 
@@ -1151,4 +1289,16 @@ private struct DesktopAliasChoices: Identifiable {
     let slug: String
     let rows: [ClaudeModelPickerRow]
     var id: String { slug }
+}
+
+private extension View {
+    func desktopGroup() -> some View {
+        frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 9))
+            .overlay {
+                RoundedRectangle(cornerRadius: 9)
+                    .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+    }
 }

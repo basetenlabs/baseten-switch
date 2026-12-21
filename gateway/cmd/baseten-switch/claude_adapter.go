@@ -99,6 +99,9 @@ func cmdClaude(args []string) int {
 		fmt.Fprintln(os.Stderr, "usage: baseten-switch claude on|off|status|reviewer on|off|status|picker <status|enable|list|add|remove|move|sync|disable>|subagents [<model>|on|inherit]|route [<family> <target|default>]|reasoning baseten <model> on|off|follow-harness|effort <value>|default  (start/stop are aliases for on/off)")
 		return 2
 	}
+	if args[0] == "connection" {
+		return cmdClientConnection(claudeHarnessName, args[1:], os.Stdout)
+	}
 	if replayed, rc := preflightClaudeTerminalReplay(args); replayed {
 		return rc
 	}
@@ -133,13 +136,7 @@ func cmdClaude(args []string) int {
 	}
 	switch args[0] {
 	case "on", "start":
-		rc := a.on()
-		if rc == 0 && a.modelPickerEnabled() {
-			if err := a.syncModelPicker(true); err != nil {
-				fmt.Fprintf(a.out, "claude on: model picker pending: %v\n", err)
-			}
-		}
-		return rc
+		return a.connect()
 	case "off", "stop":
 		return a.off()
 	case "status":
@@ -215,6 +212,8 @@ type claudeAdapter struct {
 	modelAliases map[string]string // the target client's model_aliases (subagent alias validation)
 	modelPicker  *config.ModelPicker
 	out          io.Writer // human-readable action/warning output
+
+	confirmedSettings *safefile.Snapshot
 }
 
 // claudeBeforeSettingsMutation is a test seam for changes after the adapter
@@ -259,6 +258,10 @@ func newClaudeAdapterFromEnv() (*claudeAdapter, error) {
 	if err != nil {
 		return nil, err
 	}
+	return claudeAdapterFromConfig(f, cfgPath)
+}
+
+func claudeAdapterFromConfig(f *config.File, cfgPath string) (*claudeAdapter, error) {
 	port, ports, aliases, err := claudeDoorPort(f)
 	if err != nil {
 		return nil, fmt.Errorf("%v (config: %s)", err, cfgPath)
@@ -809,6 +812,16 @@ func claudeBackupTargetSafe(bak *claudeBackup, snap *safefile.Snapshot) bool {
 
 // --- on ---------------------------------------------------------------------
 
+func (a *claudeAdapter) connect() int {
+	rc := a.on()
+	if rc == 0 && a.modelPickerEnabled() {
+		if err := a.syncModelPicker(true); err != nil {
+			fmt.Fprintf(a.out, "claude on: model picker pending: %v\n", err)
+		}
+	}
+	return rc
+}
+
 func (a *claudeAdapter) on() int {
 	lock, err := a.acquireSettingsMutationLock()
 	if err != nil {
@@ -820,6 +833,9 @@ func (a *claudeAdapter) on() int {
 	root, snap, err := readClaudeSettings(a.settingsPath)
 	if err != nil {
 		fmt.Fprintf(a.out, "claude on: %v\n", err)
+		return 1
+	}
+	if a.confirmedSettings != nil && a.confirmedSettings.Verify() != nil {
 		return 1
 	}
 	raw := snap.Data
@@ -836,6 +852,15 @@ func (a *claudeAdapter) on() int {
 	if err != nil {
 		fmt.Fprintf(a.out, "claude on: %v\n", err)
 		return 1
+	}
+	// An external gateway may have taken over since an earlier connection.
+	// Refuse to replace it if the existing receipt would restore a different URL.
+	if a.confirmedSettings != nil && !baseManaged && backupCovers(bak, claudeManagedEnvKey) {
+		original, existed := bak.Values[claudeManagedEnvKey]
+		current, present := envString(env, claudeManagedEnvKey)
+		if original != current || existed != present {
+			return 1
+		}
 	}
 	originalBackup := cloneClaudeBackup(bak)
 	if bak != nil && !claudeBackupTargetSafe(bak, snap) {
@@ -1027,6 +1052,9 @@ func (a *claudeAdapter) off() int {
 	root, snap, err := readClaudeSettings(a.settingsPath)
 	if err != nil {
 		fmt.Fprintf(a.out, "claude off: %v\n", err)
+		return 1
+	}
+	if a.confirmedSettings != nil && a.confirmedSettings.Verify() != nil {
 		return 1
 	}
 	raw := snap.Data

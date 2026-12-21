@@ -178,7 +178,7 @@ func (a *claudeAdapter) reviewer(args []string, out io.Writer) int {
 	} else if result.Error != nil {
 		fmt.Fprintln(a.out, result.Error.Message)
 	} else {
-		fmt.Fprintln(out, "Claude Code reviewer preference saved. Restart the Claude Code session to apply.")
+		fmt.Fprintln(out, "Claude Code reviewer preference saved. New sessions use this setting. Restart only the open sessions you want to update.")
 		if result.ReconciliationRequired {
 			fmt.Fprintf(a.out, "Confirm gateway activation with baseten-switch mutation reconcile %s after startup.\n", result.OperationID)
 		}

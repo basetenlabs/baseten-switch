@@ -140,6 +140,33 @@ private final class RecordingClock: RuntimeClock, @unchecked Sendable {
     }
 }
 
+private actor ConnectionRunner: CLIRunning {
+    private(set) var commands: [[String]] = []
+    private var connected = false
+    private let apply: Bool
+
+    init(apply: Bool = true) { self.apply = apply }
+
+    func run(_ request: CLIExecutionRequest) async -> CLIExecutionResult {
+        let args = request.arguments
+        commands.append(args)
+        let output: String
+        if args == ["claude", "connection", "connect", "--revision", "first"] {
+            connected = apply
+            output = #"{"state":"connected","revision":"second","enabled":true}"#
+        } else if args == ["claude", "connection", "status"] {
+            output = connected
+                ? #"{"state":"connected","revision":"second","enabled":true}"#
+                : #"{"state":"disconnected","revision":"first","enabled":true}"#
+        } else if args == ["claude", "reviewer", "status", "--json"] {
+            output = #"{"model":"","connected":\#(connected),"routing_enabled":true,"settings_pending":false,"server_review":false}"#
+        } else {
+            return CLIExecutionResult(status: 1, standardOutput: "", standardError: "", timedOut: false)
+        }
+        return CLIExecutionResult(status: 0, standardOutput: output, standardError: "", timedOut: false)
+    }
+}
+
 private actor RecoveryScriptRunner: CLIRunning {
     private(set) var arguments: [[String]] = []
     private let statusResult: CLIExecutionResult
@@ -2263,7 +2290,6 @@ final class RuntimeCoordinationTests: XCTestCase {
             XCTAssertTrue(claude.showsModelRouting)
             XCTAssertTrue(claude.showsReasoning)
             XCTAssertTrue(claude.showsSubagents)
-            XCTAssertNil(claude.activationCommand)
             XCTAssertTrue(claude.headerDescription.contains("Claude"))
             XCTAssertFalse(claude.headerDescription.contains("Codex"))
             XCTAssertFalse(claude.headerDescription.contains("OpenAI"))
@@ -2278,7 +2304,6 @@ final class RuntimeCoordinationTests: XCTestCase {
             XCTAssertTrue(codex.showsModelRouting)
             XCTAssertTrue(codex.showsReasoning)
             XCTAssertFalse(codex.showsSubagents)
-            XCTAssertNil(codex.activationCommand)
             XCTAssertTrue(codex.headerDescription.contains("Codex"))
             XCTAssertFalse(codex.headerDescription.contains("Claude"))
             XCTAssertFalse(codex.headerDescription.contains("Anthropic"))
@@ -2341,7 +2366,7 @@ final class RuntimeCoordinationTests: XCTestCase {
         let guidance = codexRoutePickerSummary()
         XCTAssertEqual(
             guidance,
-            "Choose the Baseten model used for Codex requests.")
+            "This model applies to Codex CLI sessions using the Baseten profile.")
         XCTAssertTrue(guidance.contains("Codex"))
         XCTAssertTrue(guidance.contains("Baseten"))
         XCTAssertFalse(guidance.contains("Claude"))
@@ -2457,18 +2482,72 @@ final class RuntimeCoordinationTests: XCTestCase {
         state.stop()
     }
 
-    func testDisabledClientPagesExposeOnlyExactActivationCommand() {
-        for (name, command) in [
-            ("claude-code", "baseten-switch claude on"),
-            ("codex", "baseten-switch codex on"),
-        ] {
+    func testConnectionConsentFollowsTheClientAndSavedSettings() throws {
+        let token = RoutingToken(routerBootID: "router", activeGeneration: 1)
+        let other = ClientConnectionStatus(state: .conflict, enabled: true, revision: "first")
+        XCTAssertNil(ConnectionChange(client: .codex, status: other, token: token, remove: false))
+        XCTAssertNil(ConnectionChange(client: .codex, status: other, token: token, remove: true))
+        XCTAssertNil(ConnectionChange(client: .claudeCode, status: other, token: token, remove: true))
+        XCTAssertEqual(ConnectionChange(client: .claudeCode, status: other, token: token, remove: false)?.arguments,
+                       ["claude", "connection", "replace", "--revision", "first"])
+
+        let parked = ClientConnectionStatus(state: .disconnected, enabled: false, revision: "second")
+        let enable = try XCTUnwrap(ConnectionChange(client: .codex, status: parked, token: token, remove: false))
+        XCTAssertTrue(enable.enablesListener)
+        XCTAssertEqual(enable.arguments, ["codex", "connection", "connect", "--revision", "second", "--enable-client"])
+        XCTAssertNil(ConnectionChange(client: .claudeCode, status: parked, token: token, remove: false))
+        XCTAssertNil(ConnectionChange(client: .codex, status: .unavailable, token: token, remove: false))
+        let ready = ClientConnectionStatus(state: .connected, enabled: true, revision: "third")
+        XCTAssertTrue(enable.confirmed(by: ready))
+        let remove = try XCTUnwrap(ConnectionChange(client: .codex, status: ready, token: token, remove: true))
+        XCTAssertEqual(remove.arguments, ["codex", "connection", "disconnect", "--revision", "third"])
+        XCTAssertTrue(remove.confirmed(by: other))
+        XCTAssertFalse(remove.confirmed(by: .unavailable))
+        XCTAssertFalse(enable.confirmed(by: parked))
+
+        let preview = previewVariant()
+        let environment = cliEnvironmentOverrides(configPath: "", variant: preview)
+        XCTAssertEqual(environment["BASETEN_SWITCH_CODEX_HOME"], "/tmp/baseten-switch-home/.config/baseten-switch-preview/codex")
+    }
+
+    @MainActor
+    func testConnectionRefreshesReviewerWithoutOptingInAndRequiresReadback() async throws {
+        for applied in [true, false] {
+            let runner = ConnectionRunner(apply: applied)
+            let state = mutationTestState(runner: runner)
+            await state.refresh()
+            await state.refreshConnection(.claudeCode)
+            let request = try XCTUnwrap(ConnectionChange(
+                client: .claudeCode, status: XCTUnwrap(state.connections[.claudeCode]),
+                token: XCTUnwrap(state.routingSnapshot?.token), remove: false))
+            XCTAssertTrue(state.canApply(request))
+            state.requestConnection(request)
+            XCTAssertTrue(state.hasAnyConfigMutation)
+            XCTAssertFalse(state.canApply(request))
+            state.requestConnection(request)
+            for _ in 0..<100 where state.changingConnection != nil {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            XCTAssertNil(state.changingConnection)
+            XCTAssertEqual(state.connections[.claudeCode]?.state, applied ? .connected : .disconnected)
+            XCTAssertEqual(state.claudeCodeReviewerStatus?.connected, applied)
+            XCTAssertEqual(state.claudeCodeReviewerStatus?.model, "")
+            XCTAssertEqual(state.lastError == nil, applied)
+            if applied { XCTAssertFalse(state.canApply(request)) }
+            let commands = await runner.commands
+            XCTAssertEqual(commands.filter { $0.contains("connect") }, [request.arguments])
+            XCTAssertFalse(commands.contains { $0.contains("on") || $0.contains("off") || $0.contains("claude-desktop") })
+        }
+    }
+
+    func testOnlyCodexOffersModelSelectionBeforeEnablingItsListener() {
+        for name in ["claude-code", "codex"] {
             let presentation = clientPagePresentation(
                 clientName: name,
                 clientEnabled: false,
                 globalRoutingEnabled: true,
                 globalMutationPhase: nil)
-            XCTAssertEqual(presentation.activationCommand, command)
-            XCTAssertFalse(presentation.showsModelRouting)
+            XCTAssertEqual(presentation.showsModelRouting, name == "codex")
             XCTAssertFalse(presentation.showsReasoning)
             XCTAssertFalse(presentation.showsSubagents)
         }

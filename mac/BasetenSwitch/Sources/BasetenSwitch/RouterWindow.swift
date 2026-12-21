@@ -254,6 +254,17 @@ final class RouterWindowController: NSObject, NSWindowDelegate, NSToolbarDelegat
 
     @objc private func refreshRouterStatus(_ sender: Any?) {
         guard !isPreview else { return }
+        switch navigation.selection {
+        case .overview, nil:
+            state.requestClaudeDesktopStatusRefresh()
+            Task { for client in ConnectionClient.allCases { await state.refreshConnection(client) } }
+        case .claude: Task { await state.refreshConnection(.claudeCode) }
+        case .client(let name):
+            if let client = ConnectionClient(rawValue: name) {
+                Task { await state.refreshConnection(client) }
+            }
+        default: break
+        }
         if toolbarRefreshesTraffic(selection: navigation.selection) {
             trafficStore.requestRefresh()
         } else if toolbarRefreshesRequests(selection: navigation.selection) {
@@ -506,8 +517,8 @@ func windowGlobalRoutingPresentation(
             ? "Routing overrides are active"
             : "Routing overrides are Off",
         overviewDescription: enabled
-            ? "Override clients use the saved model mappings. Claude Desktop’s gateway remains active when configured, independently of this switch."
-            : "Override clients use their native providers. Saved mappings remain editable. Claude Desktop’s gateway remains active when configured.",
+            ? "Use saved mappings for Claude Code and the Codex CLI profile. Claude Desktop has its own connection."
+            : "Claude Code uses native models. Start Codex without the Baseten profile. Claude Desktop keeps its own connection.",
         clientDescription: enabled
             ? "Global routing is On. Claude Code requests use the model mappings below."
             : "Global routing is Off. Native Claude models use Anthropic. Saved mappings remain editable and apply next time routing is On.")
@@ -523,7 +534,6 @@ func pendingGlobalRoutingStatus(
 
 struct ClientPagePresentation: Equatable {
     let headerDescription: String
-    let activationCommand: String?
     let showsModelRouting: Bool
     let showsReasoning: Bool
     let showsSubagents: Bool
@@ -537,19 +547,9 @@ func clientPagePresentation(
 ) -> ClientPagePresentation {
     let displayName = clientDisplayName(clientName)
     if !clientEnabled {
-        let command: String?
-        switch clientName {
-        case "claude-code":
-            command = "baseten-switch claude on"
-        case "codex":
-            command = "baseten-switch codex on"
-        default:
-            command = nil
-        }
         return ClientPagePresentation(
             headerDescription: "\(displayName) is not configured.",
-            activationCommand: command,
-            showsModelRouting: false,
+            showsModelRouting: clientName == "codex",
             showsReasoning: false,
             showsSubagents: false)
     }
@@ -565,7 +565,6 @@ func clientPagePresentation(
         return ClientPagePresentation(
             headerDescription:
                 "\(phaseLabel) the request to turn routing \(globalRoutingEnabled ? "On" : "Off"). Waiting for gateway confirmation. Saved settings remain visible.",
-            activationCommand: nil,
             showsModelRouting: showsModelRouting,
             showsReasoning: showsReasoning,
             showsSubagents: showsClaudeControls)
@@ -577,7 +576,6 @@ func clientPagePresentation(
             headerDescription: globalRoutingEnabled
                 ? "Global routing is On. Claude Code requests use the model mappings below."
                 : "Global routing is Off. Native Claude models use Anthropic. Saved mappings remain editable and apply next time routing is On.",
-            activationCommand: nil,
             showsModelRouting: true,
             showsReasoning: true,
             showsSubagents: true)
@@ -585,8 +583,7 @@ func clientPagePresentation(
         return ClientPagePresentation(
             headerDescription: globalRoutingEnabled
                 ? "Global routing is On. Codex requests use the configured Baseten route. Reasoning settings below apply to the selected model."
-                : "Global routing is Off. The Baseten profile requires routing On; start Codex without the profile to use OpenAI.",
-            activationCommand: nil,
+                : "Routing overrides are off. Start Codex without the Baseten profile to use your default provider.",
             showsModelRouting: true,
             showsReasoning: true,
             showsSubagents: false)
@@ -594,7 +591,6 @@ func clientPagePresentation(
         return ClientPagePresentation(
             headerDescription:
                 "This client has no dedicated configuration controls.",
-            activationCommand: nil,
             showsModelRouting: false,
             showsReasoning: false,
             showsSubagents: false)
@@ -734,7 +730,7 @@ private struct RouterConfigurationView: View {
         case .claude:
             ClaudeSettingsView(
                 state: state, requests: requestsStore, isPreview: isPreview,
-                openDesktopSetup: navigation.openDesktopSetup,
+                navigation: navigation,
                 viewRequests: { navigation.selection = .requests },
                 takeReviewerEntry: navigation.takeClaudeReviewerEntry)
         case .client(let name):
@@ -748,9 +744,11 @@ private struct RouterConfigurationView: View {
             } else if let client = state.clients.first(where: { $0.name == name }) {
                 ClientRoutingView(
                     state: state,
+                    navigation: navigation,
                     client: client,
                     isPreview: isPreview,
                     openAutoModeReview: { navigation.openClaudeReview(for: name) })
+                    .id(name)
             } else {
                 Text("This routing client is no longer available.")
                     .foregroundStyle(.secondary)
@@ -758,6 +756,7 @@ private struct RouterConfigurationView: View {
         case .overview, .none:
             RoutingOverviewView(
                 state: state,
+                navigation: navigation,
                 doorStore: doorStore,
                 variant: variant,
                 isPreview: isPreview)
@@ -804,6 +803,7 @@ private struct RouterConfigurationView: View {
 
 private struct RoutingOverviewView: View {
     @ObservedObject var state: BasetenSwitchState
+    let navigation: RouterWindowNavigation
     @ObservedObject var doorStore: DoorStatusStore
     let variant: AppVariant
     let isPreview: Bool
@@ -811,19 +811,22 @@ private struct RoutingOverviewView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
-                Label("Overview", systemImage: "switch.2")
-                    .font(.title2.weight(.semibold))
-
-                liveRequestPath
-
-                SavedAPIKeyView(state: state, isPreview: isPreview)
+                Text("Overview").font(.title2.weight(.semibold))
 
                 if state.routingSnapshot != nil {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Clients").font(.headline)
+                        ClientConnections(state: state, page: .overview, isPreview: isPreview, navigation: navigation)
+                    }
                     routingGroup
-                    automaticFallbackGroup
-                    statusGroup
                 } else {
                     stopped
+                }
+                SavedAPIKeyView(state: state, isPreview: isPreview)
+                liveRequestPath
+                if state.routingSnapshot != nil {
+                    automaticFallbackGroup
+                    statusGroup
                 }
 
                 if let error = state.lastError, !error.isEmpty {
@@ -1013,17 +1016,20 @@ private struct RoutingOverviewView: View {
 
     private var routingGroup: some View {
         RoutingSectionCard {
-            Label("Routing Overrides", systemImage: "arrow.triangle.branch")
-                .font(.headline)
+            Label("Routing Overrides", systemImage: "arrow.triangle.branch").font(.headline)
         } content: {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(globalTitle)
-                    .font(.body.weight(.medium))
-                Text(globalDescription)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+            Toggle(isOn: Binding(
+                get: { state.displayedGlobalRoutingEnabled },
+                set: { if !isPreview { state.requestGlobalRouting($0) } }
+            )) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(globalTitle).font(.body.weight(.medium))
+                    Text(globalDescription).font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
+            .toggleStyle(.switch)
+            .disabled(isPreview || !state.canMutateRouting || state.hasAnyConfigMutation)
             .padding(6)
         }
         .accessibilityIdentifier("overview-global-routing")
@@ -1213,6 +1219,7 @@ private struct RoutingOverviewView: View {
 
 private struct ClientRoutingView: View {
     @ObservedObject var state: BasetenSwitchState
+    let navigation: RouterWindowNavigation
     let client: ClientStatus
     let isPreview: Bool
     let openAutoModeReview: () -> Void
@@ -1221,30 +1228,37 @@ private struct ClientRoutingView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 header
-                if client.name == "claude-code" {
-                    Button("Open Auto mode review", action: openAutoModeReview)
-                        .buttonStyle(.link)
-                }
-                if let command = presentation.activationCommand {
-                    disabledClientCallout(command: command)
-                } else {
-                    warnings
-                    if presentation.showsModelRouting {
-                        modelRoutingSection
-                    }
-                    if client.name == "claude-code" {
-                        ClaudeModelPickerSectionView(
-                            state: state,
-                            client: client,
-                            isPreview: isPreview)
-                    }
-                    if presentation.showsReasoning {
-                        reasoningSection
-                    }
-                    if presentation.showsSubagents {
-                        subagentSection
+                if let connection = ConnectionClient(rawValue: client.name) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text(connection == .claudeCode ? "Connection" : "Codex CLI profile").font(.headline)
+                            Spacer()
+                            if connection == .claudeCode {
+                                Button("Auto mode review", action: openAutoModeReview).buttonStyle(.link)
+                            }
+                        }
+                        ClientConnections(
+                            state: state, page: .client(connection), isPreview: isPreview,
+                            navigation: navigation)
                     }
                 }
+                warnings
+                if presentation.showsModelRouting {
+                    modelRoutingSection
+                }
+                if client.name == "codex" {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Default sessions").font(.headline)
+                        Text("Starting Codex without the Baseten profile or using the desktop app keeps your current provider.")
+                            .font(.callout).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                if client.name == "claude-code" && client.enabled {
+                    ClaudeModelPickerSectionView(state: state, client: client, isPreview: isPreview)
+                }
+                if presentation.showsReasoning { reasoningSection }
+                if presentation.showsSubagents { subagentSection }
             }
             .padding(28)
             .frame(maxWidth: 720, alignment: .leading)
@@ -1262,30 +1276,15 @@ private struct ClientRoutingView: View {
     }
 
     private var header: some View {
-        HStack(alignment: .center, spacing: 12) {
-            ClientBrandMark(clientName: client.name, size: 24)
-                .frame(width: 38, height: 38)
-                .background(
-                    Color.secondary.opacity(0.1),
-                    in: RoundedRectangle(cornerRadius: 9))
-            VStack(alignment: .leading, spacing: 3) {
-                Text(clientDisplayName(client.name))
-                    .font(.title2.weight(.semibold))
-                Text(clientHeaderDescription)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+        HStack(spacing: 10) {
+            if client.name == "claude-code" {
+                Image(systemName: "terminal").accessibilityHidden(true)
+            } else {
+                ClientBrandMark(clientName: client.name, size: 20)
             }
-            Spacer()
+            Text(clientDisplayName(client.name))
         }
-    }
-
-    private func disabledClientCallout(command: String) -> some View {
-        warningBanner(
-            "\(clientDisplayName(client.name)) is disabled. Run \(command) to configure and enable it.",
-            symbol: "pause.circle.fill",
-            color: .secondary)
-            .accessibilityIdentifier("client-disabled-callout")
+        .font(.title2.weight(.semibold))
     }
 
     @ViewBuilder
@@ -1332,6 +1331,12 @@ private struct ClientRoutingView: View {
                 .font(.headline)
         } content: {
             VStack(spacing: 0) {
+                if state.globalMutationPhase != nil || !state.displayedGlobalRoutingEnabled {
+                    Text(presentation.headerDescription)
+                        .font(.callout).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.bottom, 8)
+                }
                 if !isPreview {
                     modelCatalogStatus
                 }
@@ -1695,70 +1700,62 @@ private struct ClientRoutingView: View {
             pendingTarget: state.pendingCodexRouteTarget())
         let pending = state.isCodexRouteMutationPending()
 
-        return HStack(alignment: .center, spacing: 14) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text("Codex Requests")
-                Text(codexRouteConfiguredLabel(
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 10) {
+                Text("Codex")
+                Spacer(minLength: 0)
+                if pending {
+                    ProgressView()
+                        .controlSize(.small)
+                        .accessibilityLabel("Saving Codex model")
+                }
+                Picker(
+                    "Codex model",
+                    selection: codexRouteBinding
+                ) {
+                    if !projection.selectable.isEmpty {
+                        Section("Baseten") {
+                            ForEach(
+                                projection.selectable,
+                                id: \.target
+                            ) { model in
+                                Text(modelDisplayLabel(model))
+                                    .tag(CodexRoutePickerSelection.catalog(
+                                        model.target))
+                            }
+                        }
+                    }
+                    if case .custom(let target) = selection {
+                        Text("Unavailable · \(catalogModelDisplayLabel(target, catalog: client.modelCatalog))")
+                            .tag(CodexRoutePickerSelection.custom(target))
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(width: 230, alignment: .trailing)
+                .disabled(
+                    !state.canMutateRouting || pending || !state.modelCatalogAllowsMutation
+                        || projection.selectable.isEmpty)
+                .help(controlHelp)
+                .accessibilityLabel("Codex model")
+                .accessibilityValue(codexRouteConfiguredLabel(
                     client,
                     catalog: client.modelCatalog))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                .accessibilityIdentifier("codex-model-routing")
+            }
+            if client.enabled {
                 Text(codexRouteEffectiveStatus(
                     client,
-                    globalRoutingEnabled:
-                        state.displayedGlobalRoutingEnabled,
+                    globalRoutingEnabled: state.displayedGlobalRoutingEnabled,
                     globalMutationPhase: state.globalMutationPhase,
                     catalog: client.modelCatalog))
                     .font(.caption)
-                    .foregroundStyle(
-                        state.globalMutationPhase == nil
-                            && state.displayedGlobalRoutingEnabled
-                            ? Color.secondary
-                            : Color.orange)
-                Text(codexRoutePickerSummary())
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .foregroundStyle(state.globalMutationPhase == nil && state.displayedGlobalRoutingEnabled
+                                     ? Color.secondary : Color.orange)
             }
-            Spacer()
-            if pending {
-                ProgressView()
-                    .controlSize(.small)
-                    .accessibilityLabel("Saving Codex model")
-            }
-            Picker(
-                "Codex model",
-                selection: codexRouteBinding
-            ) {
-                if !projection.selectable.isEmpty {
-                    Section("Baseten") {
-                        ForEach(
-                            projection.selectable,
-                            id: \.target
-                        ) { model in
-                            Text(modelDisplayLabel(model))
-                                .tag(CodexRoutePickerSelection.catalog(
-                                    model.target))
-                        }
-                    }
-                }
-                if case .custom(let target) = selection {
-                    Text("Unavailable · \(catalogModelDisplayLabel(target, catalog: client.modelCatalog))")
-                        .tag(CodexRoutePickerSelection.custom(target))
-                }
-            }
-            .labelsHidden()
-            .pickerStyle(.menu)
-            .frame(width: 230, alignment: .trailing)
-            .disabled(
-                !canEdit || pending || !state.modelCatalogAllowsMutation
-                    || projection.selectable.isEmpty)
-            .help(controlHelp)
-            .accessibilityLabel("Codex model")
-            .accessibilityValue(codexRouteConfiguredLabel(
-                client,
-                catalog: client.modelCatalog))
-            .accessibilityIdentifier("codex-model-routing")
+            Text(codexRoutePickerSummary())
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.vertical, 9)
         .padding(.horizontal, 4)
@@ -1868,10 +1865,6 @@ private struct ClientRoutingView: View {
             }
             .padding(4)
         }
-    }
-
-    private var clientHeaderDescription: String {
-        presentation.headerDescription
     }
 
     private var canEdit: Bool {
@@ -2087,7 +2080,7 @@ func codexRouteConfiguredLabel(
 }
 
 func codexRoutePickerSummary() -> String {
-    "Choose the Baseten model used for Codex requests."
+    "This model applies to Codex CLI sessions using the Baseten profile."
 }
 
 func codexRouteEffectiveStatus(

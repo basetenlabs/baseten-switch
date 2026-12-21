@@ -243,7 +243,7 @@ private actor DesktopFixture: CLIRunning, AdminStatusReading, ModelCatalogReadin
 }
 
 final class ClaudeDesktopTests: XCTestCase {
-    func testLegacyReviewerHintRequiresExplicitStandaloneStatus() throws {
+    func testReviewUpgradeRequiresConnectedFlashWithAnExplicitOptOut() throws {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         for preference: Bool? in [nil, false, true] {
@@ -252,7 +252,16 @@ final class ClaudeDesktopTests: XCTestCase {
             ]
             code["server_review"] = preference
             let status = try decoder.decode(ClaudeCodeReviewerStatus.self, from: Data(desktopJSON(code).utf8))
-            XCTAssertEqual(status.standaloneOnly, preference == false)
+            XCTAssertEqual(status.canUpgradeReview, preference == false)
+        }
+        for (model, connected, routing) in [
+            ("", true, true), ("example/custom", true, true),
+            (claudeReviewerPreset, false, true), (claudeReviewerPreset, true, false),
+        ] {
+            let status = ClaudeCodeReviewerStatus(
+                model: model, connected: connected, routingEnabled: routing,
+                settingsPending: false, serverReview: false)
+            XCTAssertFalse(status.canUpgradeReview)
         }
     }
 
@@ -431,8 +440,8 @@ final class ClaudeDesktopTests: XCTestCase {
                                      clients: [code], auth: auth), .none)
         let presentation = windowGlobalRoutingPresentation(enabled: false, phase: nil)
         XCTAssertEqual(presentation.overviewTitle, "Routing overrides are Off")
-        XCTAssertTrue(presentation.overviewDescription.contains("Override clients"))
-        XCTAssertTrue(presentation.overviewDescription.contains("Claude Desktop’s gateway remains active when configured"))
+        XCTAssertTrue(presentation.overviewDescription.contains("Claude Code uses native models"))
+        XCTAssertTrue(presentation.overviewDescription.contains("Claude Desktop keeps its own connection"))
         XCTAssertEqual(livePathConfiguredRoute(client: desktop, globalRoutingEnabled: false),
                        "Selected Baseten models · independent of routing overrides")
         XCTAssertEqual(routingDestinationLabel(desktop), "Baseten gateway")

@@ -104,6 +104,10 @@ enum ClaudeDesktopConfigurationError: LocalizedError {
     }
 }
 
+enum ClaudeDesktopProfileState {
+    case absent, pending, applied
+}
+
 struct ClaudeDesktopConfigurationStore {
     private let support: URL
     private let managedPreferences: URL
@@ -184,16 +188,20 @@ struct ClaudeDesktopConfigurationStore {
     }
 
     func isConfigured(connection: ClaudeDesktopConnectionSettings, appVersion: String? = nil) -> Bool {
+        profileState(connection: connection, appVersion: appVersion) == .applied
+    }
+
+    func profileState(connection: ClaudeDesktopConnectionSettings, appVersion: String?) -> ClaudeDesktopProfileState {
         do {
             _ = try connection.configurationData(appVersion: appVersion)
             try checkPolicy()
-            guard try snapshot(pending) == nil else { return false }
+            guard try snapshot(pending) == nil else { return .absent }
             let meta = try metadata()
             guard let id = meta["appliedId"] as? String,
                   let entries = meta["entries"] as? [[String: Any]],
                   entries.contains(where: { $0["id"] as? String == id }),
                   try object(at: root.appendingPathComponent("claude_desktop_config.json"))["deploymentMode"] as? String == "3p",
-                  let file = try snapshot(library.appendingPathComponent("\(id).json")) else { return false }
+                  let file = try snapshot(library.appendingPathComponent("\(id).json")) else { return .absent }
             let settings = try object(file.data)
             let policyMatches: Bool
             if let reviewer = connection.autoModeReviewer {
@@ -210,13 +218,14 @@ struct ClaudeDesktopConfigurationStore {
                 let classifier = settings["autoModeClassifierModel"] as? String ?? ""
                 policyMatches = !ClaudeDesktopAutoModeReviewer.isDiscoveryID(classifier)
             }
-            return policyMatches && settings["inferenceProvider"] as? String == "gateway"
+            guard settings["inferenceProvider"] as? String == "gateway"
                 && settings["inferenceGatewayBaseUrl"] as? String == connection.baseURL
                 && settings["inferenceCredentialKind"] as? String == "static"
                 && settings["inferenceGatewayAuthScheme"] as? String == connection.authScheme
                 && (settings["inferenceGatewayApiKey"] as? String)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-        } catch { return false }
+                    .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false else { return .absent }
+            return policyMatches ? .applied : .pending
+        } catch { return .absent }
     }
 
     private struct Snapshot: Equatable {
@@ -239,11 +248,15 @@ struct ClaudeDesktopConfigurationStore {
         let createdDirectories: [String]
     }
 
-    private func validateInputs(_ version: String, _ connection: ClaudeDesktopConnectionSettings) throws -> Data {
+    static func supportsAutomaticSetup(_ version: String, connection: ClaudeDesktopConnectionSettings) -> Bool {
         let reviewerCompatibleVersions = ["18.35363.2", "18.57950.1", "19.9903.1", ClaudeDesktopConnectionSettings.serverReviewVersion]
         let earlierGatewayVersions = ["2.42304.0", "3.6556.1", "3.6556.2"]
-        guard reviewerCompatibleVersions.contains(version)
+        return reviewerCompatibleVersions.contains(version)
             || (connection.autoModeReviewer == nil && earlierGatewayVersions.contains(version))
+    }
+
+    private func validateInputs(_ version: String, _ connection: ClaudeDesktopConnectionSettings) throws -> Data {
+        guard Self.supportsAutomaticSetup(version, connection: connection)
         else { throw ClaudeDesktopConfigurationError.unsupportedVersion }
         let profile = try connection.configurationData(appVersion: version)
         guard !configurationName.isEmpty, configurationName.count <= 100 else { throw ClaudeDesktopConfigurationError.invalidLibrary }

@@ -433,12 +433,30 @@ func TestClaudeCodeAdapterNeverSelectsDesktopAsLegacyFallback(t *testing.T) {
 }
 
 func TestClaudeDesktopReviewerUsesJournalAndPreservesOtherSettings(t *testing.T) {
+	testClaudeDesktopReviewer(t, "")
+}
+
+func TestClaudeDesktopReviewerUpgradesStandaloneFlashInPlace(t *testing.T) {
+	testClaudeDesktopReviewer(t, config.ClaudeAutoModeReviewerPreset)
+}
+
+func testClaudeDesktopReviewer(t *testing.T, initialModel string) {
+	t.Helper()
 	env := newSubagentTestEnv(t, false)
 	desktopSuccess(t, "setup")
+	desktopSuccess(t, "models", "add", "example/main")
 	desktopSuccess(t, "models", "add", config.ClaudeAutoModeReviewerPreset)
+	if initialModel != "" {
+		if err := config.SetClientAutoModeReviewer(env.cfgPath, config.ClaudeDesktopClientName, initialModel, false); err != nil {
+			t.Fatal(err)
+		}
+	}
 	before, err := config.Load(env.cfgPath)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if client := desktopConfigClient(before); client.AutoModeClassifierModel != initialModel || client.AutoModeServerReview {
+		t.Fatalf("expected initial reviewer %q without server review", initialModel)
 	}
 	beforeCode, _ := json.Marshal(before.Clients[0])
 	beforePicker, _ := json.Marshal(desktopConfigClient(before).ModelPicker)
