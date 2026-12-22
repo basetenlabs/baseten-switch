@@ -136,7 +136,10 @@ if [[ "$VARIANT" == stable ]]; then
     fi
     CLI="$cli_scratch/baseten-switch"
     codesign --verify --strict "$CLI"
-    lipo "$CLI" -verify_arch arm64 x86_64
+    # Xcode 27's lipo rejects more than one architecture per -verify_arch.
+    for arch in arm64 x86_64; do
+        lipo "$CLI" -verify_arch "$arch" || fail "credential command is missing the $arch slice"
+    done
     digest="$(shasum -a 256 "$CLI")"
     printf '%s %s\n' "${digest%% *}" "$(stat -f '%z' "$CLI")" > "$cli_scratch/identity"
     SWIFT_BUILD_FLAGS+=(-Xlinker -sectcreate -Xlinker __TEXT -Xlinker __switch_cli -Xlinker "$cli_scratch/identity")
