@@ -336,7 +336,7 @@ final class ClaudeDesktopTests: XCTestCase {
     }
 
     @MainActor
-    func testReviewerSwitchesWaitForTheirOwnSavedSettings() async {
+    func testReviewerSwitchesWaitForTheirOwnSavedSettings() async throws {
         let fixture = DesktopFixture()
         let state = makeState(fixture)
         defer { state.stop() }
@@ -359,26 +359,38 @@ final class ClaudeDesktopTests: XCTestCase {
             return view.subviews.flatMap { switchStates(in: $0) }
         }
 
-        host.layoutSubtreeIfNeeded()
-        XCTAssertEqual(switchStates(in: host), [])
+        // Loading a setting can finish before SwiftUI updates the hidden window.
+        func assertSwitches(
+            _ expected: [NSControl.StateValue],
+            file: StaticString = #filePath, line: UInt = #line
+        ) async throws {
+            let deadline = ContinuousClock.now + .seconds(2)
+            let expected = expected.sorted { $0.rawValue < $1.rawValue }
+            while true {
+                host.layoutSubtreeIfNeeded()
+                let actual = switchStates(in: host).sorted { $0.rawValue < $1.rawValue }
+                if actual == expected { return }
+                if ContinuousClock.now >= deadline {
+                    XCTAssertEqual(actual, expected, file: file, line: line)
+                    return
+                }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        }
+
+        try await assertSwitches([])
 
         state.requestClaudeDesktopStatusRefresh()
         await state.waitForClaudeDesktopStatusRefresh()
-        host.layoutSubtreeIfNeeded()
-        XCTAssertEqual(switchStates(in: host), [.off])
+        try await assertSwitches([.off])
 
         await state.refreshClaudeCodeReviewerStatus()
-        host.layoutSubtreeIfNeeded()
-        let loaded = switchStates(in: host)
-        XCTAssertEqual(loaded.count, 2)
-        XCTAssertTrue(loaded.contains(.on))
-        XCTAssertTrue(loaded.contains(.off))
+        try await assertSwitches([.on, .off])
 
         // A later settings refresh can change an already visible switch.
         await fixture.setCodeReviewerEnabled(false)
         await state.refreshClaudeCodeReviewerStatus()
-        host.layoutSubtreeIfNeeded()
-        XCTAssertEqual(switchStates(in: host), [.off, .off])
+        try await assertSwitches([.off, .off])
     }
 
     @MainActor

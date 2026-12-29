@@ -140,13 +140,7 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
             SWIFTPM_MODULECACHE_OVERRIDE="$SWIFT_MODULE_CACHE" \
             swift test --disable-sandbox --scratch-path "$SWIFT_BUILD"
     ) > "$TMPDIR_CHECK/swifttest.out" 2>&1 \
-        || {
-            # Failures earlier in the suite can fall outside the log tail.
-            sed -nE 's|^.*/([^/]+\.swift:[0-9]+): error: (-\[[^]]+\]).*|\1 \2|p' \
-                "$TMPDIR_CHECK/swifttest.out"
-            tail -40 "$TMPDIR_CHECK/swifttest.out"
-            fail "swift test"
-        }
+        || { tail -40 "$TMPDIR_CHECK/swifttest.out"; fail "swift test"; }
     SWIFT_TEST_COUNT="$(
         grep -E 'Executed [0-9]+ tests,' "$TMPDIR_CHECK/swifttest.out" \
             | tail -1 \
