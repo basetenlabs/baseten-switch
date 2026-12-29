@@ -1,5 +1,7 @@
+import AppKit
 import Foundation
 import ServiceManagement
+import SwiftUI
 import XCTest
 @testable import BasetenSwitch
 
@@ -58,6 +60,7 @@ private actor DesktopFixture: CLIRunning, AdminStatusReading, ModelCatalogReadin
     private var configured: Bool
     private var rows: [[String: Any]]
     private var reviewerEnabled = false
+    private var codeReviewerEnabled = true
     private var generation = 1
     private var available = true
     private var catalogUnavailable = false
@@ -73,6 +76,7 @@ private actor DesktopFixture: CLIRunning, AdminStatusReading, ModelCatalogReadin
     }
 
     func setUnavailable() { available = false }
+    func setCodeReviewerEnabled(_ enabled: Bool) { codeReviewerEnabled = enabled }
     func setCatalogUnavailable(_ unavailable: Bool) { catalogUnavailable = unavailable }
 
     func fetchStatus() async throws -> AdminStatusSnapshot {
@@ -119,6 +123,13 @@ private actor DesktopFixture: CLIRunning, AdminStatusReading, ModelCatalogReadin
 
     func run(_ request: CLIExecutionRequest) async -> CLIExecutionResult {
         requests.append(request)
+        if request.arguments.suffix(4) == ["claude", "reviewer", "status", "--json"] {
+            return result([
+                "model": codeReviewerEnabled ? claudeReviewerPreset : "",
+                "connected": true, "routing_enabled": true, "settings_pending": false,
+                "server_review": codeReviewerEnabled,
+            ])
+        }
         guard let start = request.arguments.firstIndex(of: "claude-desktop") else {
             return result(["ok": false], status: 1)
         }
@@ -322,6 +333,52 @@ final class ClaudeDesktopTests: XCTestCase {
         connection["auto_mode_classifier"] = reviewer
         object["connection"] = connection
         XCTAssertNil(ClaudeDesktopStatus(json: desktopJSON(object)))
+    }
+
+    @MainActor
+    func testReviewerSwitchesWaitForTheirOwnSavedSettings() async {
+        let fixture = DesktopFixture()
+        let state = makeState(fixture)
+        defer { state.stop() }
+        await state.refresh()
+        let view = ClaudeSettingsView(
+            state: state,
+            requests: RequestsStore(reader: RequestsAPIClient(runtime: state.variant.runtime)),
+            isPreview: true, navigation: RouterWindowNavigation(),
+            viewRequests: {}, takeReviewerEntry: { nil })
+        let host = NSHostingView(rootView: view)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 760, height: 700),
+            styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+
+        func switchStates(in view: NSView) -> [NSControl.StateValue] {
+            if let control = view as? NSSwitch { return [control.state] }
+            return view.subviews.flatMap { switchStates(in: $0) }
+        }
+
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(switchStates(in: host), [])
+
+        state.requestClaudeDesktopStatusRefresh()
+        await state.waitForClaudeDesktopStatusRefresh()
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(switchStates(in: host), [.off])
+
+        await state.refreshClaudeCodeReviewerStatus()
+        host.layoutSubtreeIfNeeded()
+        let loaded = switchStates(in: host)
+        XCTAssertEqual(loaded.count, 2)
+        XCTAssertTrue(loaded.contains(.on))
+        XCTAssertTrue(loaded.contains(.off))
+
+        // A later settings refresh can change an already visible switch.
+        await fixture.setCodeReviewerEnabled(false)
+        await state.refreshClaudeCodeReviewerStatus()
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(switchStates(in: host), [.off, .off])
     }
 
     @MainActor
