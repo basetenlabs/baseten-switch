@@ -27,8 +27,7 @@ import (
 // admin server for the verify poll (or a router-down path).
 
 // subagentTestEnv bundles the temp paths and stubs for one subagents
-// test. The fake admin server (when non-nil) lets the SIGHUP verify poll
-// succeed; a nil server models the router-down path.
+// test. The fake admin server can verify a reload or simulate an outage.
 type subagentTestEnv struct {
 	cfgPath   string
 	settings  string
@@ -40,9 +39,8 @@ type subagentTestEnv struct {
 // newSubagentTestEnv sets up a hermetic subagents test: temp gateway.yaml
 // with a claude-code client (anthropic shape, model_aliases, a door
 // port), temp settings.json pointing at the door, a stub signalRouter
-// recorder, and optionally a fake admin server for the verify poll.
-// Pass adminDown=true for the router-down path (no admin server, no
-// pidfile so classifyPidfile returns not-alive).
+// recorder, and a fake admin server for the verify poll.
+// With adminDown, requests fail and the router has no pidfile.
 func newSubagentTestEnv(t *testing.T, adminDown bool) *subagentTestEnv {
 	t.Helper()
 	dir := t.TempDir()
@@ -73,13 +71,16 @@ func newSubagentTestEnv(t *testing.T, adminDown bool) *subagentTestEnv {
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, `{"ok":true,"uptime_seconds":42,"version":%q}`, version.Version)
 	})
-	if !adminDown {
-		adminSrv := httptest.NewServer(mux)
-		t.Cleanup(adminSrv.Close)
-		t.Setenv("BASETEN_SWITCH_ADMIN_ADDR", hostPort(t, adminSrv.URL))
-	} else {
-		t.Setenv("BASETEN_SWITCH_ADMIN_ADDR", closedPortAddr(t))
+	var admin http.Handler = mux
+	if adminDown {
+		// Keep the port bound so a concurrent test cannot answer the offline probe.
+		admin = http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			panic(http.ErrAbortHandler)
+		})
 	}
+	adminSrv := httptest.NewServer(admin)
+	t.Cleanup(adminSrv.Close)
+	t.Setenv("BASETEN_SWITCH_ADMIN_ADDR", hostPort(t, adminSrv.URL))
 
 	// Stub signalRouter to record SIGHUPs instead of signaling a real
 	// process.
