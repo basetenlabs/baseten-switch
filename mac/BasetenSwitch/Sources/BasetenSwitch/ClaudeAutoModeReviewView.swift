@@ -120,7 +120,7 @@ struct ClaudeSettingsView: View {
             title: "Claude Code",
             detail: disabledReason ?? codeDetail(failed: failed),
             attention: code?.settingsPending == true || codeEnabled && failed,
-            enabled: codeEnabled,
+            enabled: code == nil ? nil : codeEnabled,
             canToggle: disabledReason == nil,
             offerServerReview: code?.canUpgradeReview == true,
             identifier: "claude-code-reviewer-opt-in",
@@ -224,7 +224,7 @@ struct ClaudeSettingsView: View {
             title: "Claude Desktop · Code tab",
             detail: detail,
             attention: applyNeeded || desktopEnabled && failed,
-            enabled: desktopEnabled,
+            enabled: desktop == nil ? nil : desktopEnabled,
             canToggle: canEdit,
             offerServerReview: profile.serverReview == false,
             identifier: "claude-desktop-reviewer-opt-in",
@@ -262,7 +262,7 @@ struct ClaudeSettingsView: View {
     }
 
     private func reviewerRow<Action: View>(
-        clientName: String, title: String, detail: String, attention: Bool, enabled: Bool,
+        clientName: String, title: String, detail: String, attention: Bool, enabled: Bool?,
         canToggle: Bool, offerServerReview: Bool, identifier: String, set: @escaping (Bool) -> Void,
         @ViewBuilder action: () -> Action
     ) -> some View {
@@ -278,7 +278,7 @@ struct ClaudeSettingsView: View {
                         .font(.caption)
                         .foregroundStyle(attention ? Color.orange : Color.secondary)
                         .fixedSize(horizontal: false, vertical: true)
-                    if enabled && canToggle && offerServerReview {
+                    if enabled == true && canToggle && offerServerReview {
                         Button("Use server review") { set(true) }
                             .buttonStyle(.link)
                             .controlSize(.small)
@@ -289,20 +289,24 @@ struct ClaudeSettingsView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            HStack(spacing: 6) {
-                Button(enabled ? "On" : "Off") { set(!enabled) }
-                    .buttonStyle(.plain)
-                    .font(.caption).foregroundStyle(.secondary)
-                    .focusable(false)
-                    .accessibilityHidden(true)
-                Toggle(title, isOn: Binding(get: { enabled }, set: set))
-                    .toggleStyle(.switch)
-                    .labelsHidden()
-                    .controlSize(.small)
-                    .accessibilityHint(Text(detail))
-                    .accessibilityIdentifier(identifier)
+            if let enabled {
+                HStack(spacing: 6) {
+                    Button(enabled ? "On" : "Off") { set(!enabled) }
+                        .buttonStyle(.plain)
+                        .font(.caption).foregroundStyle(.secondary)
+                        .focusable(false)
+                        .accessibilityHidden(true)
+                    Toggle(title, isOn: Binding(get: { enabled }, set: set))
+                        .toggleStyle(.switch)
+                        // Animating a settings readback can re-enter SwiftUI layout from NSSwitch.
+                        .transaction { $0.disablesAnimations = true }
+                        .labelsHidden()
+                        .controlSize(.small)
+                        .accessibilityHint(Text(detail))
+                        .accessibilityIdentifier(identifier)
+                }
+                .disabled(!canToggle)
             }
-            .disabled(!canToggle)
         }
         .help(detail)
         .padding(.horizontal, 14)
