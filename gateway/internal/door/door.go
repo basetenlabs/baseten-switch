@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/basetenlabs/baseten-switch/gateway/internal/localhttp"
+	"github.com/basetenlabs/baseten-switch/gateway/internal/proxy"
 	"github.com/basetenlabs/baseten-switch/gateway/internal/version"
 )
 
@@ -465,6 +466,15 @@ func (d *Door) probeOnce() {
 func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet && r.URL.Path == "/doorz" {
 		d.serveDoorz(w)
+		return
+	}
+	// Handle single-use credentials before buffering for router failover.
+	if r.URL.Path == proxy.AnthropicTokenPath {
+		if d.cfg.Shape != ShapeAnthropic && d.cfg.Shape != ShapeAnthropic+"+"+ShapeOpenAI {
+			http.NotFound(w, r)
+			return
+		}
+		proxy.ForwardAnthropicToken(w, r, d.client.Transport)
 		return
 	}
 	if d.skipRouter() {
