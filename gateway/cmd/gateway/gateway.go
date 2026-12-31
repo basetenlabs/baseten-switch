@@ -1464,7 +1464,7 @@ func (lg *listenerGroup) resolveClient(r *http.Request) *clientListener {
 			return clients[0]
 		}
 		return nil
-	case "/v1/messages", "/v1/messages/count_tokens":
+	case "/v1/messages", "/v1/messages/count_tokens", proxy.AnthropicTokenPath:
 		return byShape("anthropic")
 	case "/v1/chat/completions", "/v1/responses":
 		return byShape("openai")
@@ -1520,6 +1520,14 @@ func (g *Gateway) handleClient(cl *clientListener, w http.ResponseWriter, r *htt
 		switch shape {
 		case "anthropic":
 			switch path {
+			case proxy.AnthropicTokenPath:
+				if cl.cfg.NativeDisabled {
+					proxy.DrainBody(r)
+					g.reject(w, http.StatusNotFound, "not found: "+path)
+					return
+				}
+				proxy.ForwardAnthropicToken(w, r, g.client.Transport)
+				return
 			case "/v1/messages":
 				g.forwardMessages(cl, w, r)
 				return
